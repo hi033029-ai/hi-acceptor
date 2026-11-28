@@ -250,18 +250,18 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       prefs.edit().putString("lastEvent", "Skipped: fare, currency, or pickup time was unclear").apply()
       return
     }
-    val expectedCurrency = settings.optString("currency", "SAR")
-    if (candidate.currency != expectedCurrency) {
-      prefs.edit().putString("lastEvent", "Skipped: offer currency does not match $expectedCurrency").apply()
+    val ruleFailure = ruleFailure(candidate)
+    if (ruleFailure != null) {
+      if (!validRules()) {
+        prefs.edit().putString("lastEvent", ruleFailure).apply()
+        return
+      }
+      declineOffer(offer, ruleFailure)
       return
     }
     val excluded = readCircles("excludedAreas")
     val preferred = readCircle(settings.optJSONObject("preferredArea"))
     val destinationQuery = candidate.destination
-    if (!matchesRules(candidate)) {
-      declineOffer(offer, "Ride does not meet your saved fare, pickup-time, currency, or destination rules")
-      return
-    }
     val now = SystemClock.elapsedRealtime()
 
     if (excluded.isEmpty() && preferred == null) {
@@ -331,7 +331,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
     val root = currentOfferRoot(offer, prefs) ?: return
     handledOffer = offer
-    if (performNodeClick(findRejectNode(root), root.windowId, offer.driverPackage)) {
+    if (performNodeClick(findRejectNode(root, offer.driverPackage), root.windowId, offer.driverPackage)) {
       prefs.edit().putString("lastEvent", "Decline requested (unconfirmed): $reason").apply()
       if (offer.driverPackage == JEENY) offer.operationSession?.let(::scheduleMapRecenter)
     } else {
@@ -540,14 +540,29 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return if (looksOnline) DriverScreen.ONLINE_HOME else DriverScreen.UNKNOWN
   }
 
-  private fun matchesRules(parsed: Parsed): Boolean {
-    val currency = parsed.currency
-    val expectedCurrency = settings.optString("currency", "SAR").uppercase(Locale.ROOT)
-    if (currency != expectedCurrency) return false
+  private fun validRules(): Boolean {
     val min = settings.optDouble("minFare", Double.NaN)
     val max = settings.optDouble("maxFare", Double.NaN)
-    val maxPickup = settings.optDouble("maxPickupMinutes", 5.0)
-    return min.isFinite() && max.isFinite() && max > min && parsed.fare >= min && parsed.fare <= max && parsed.pickupMinutes <= maxPickup
+    val pickup = settings.optDouble("maxPickupMinutes", Double.NaN)
+    return settings.optString("currency", "SAR").uppercase(Locale.ROOT) in currencyCodes &&
+      min.isFinite() && max.isFinite() && min >= 0 && max > min && pickup.isFinite() && pickup > 0
+  }
+
+  private fun matchesRules(parsed: Parsed): Boolean = ruleFailure(parsed) == null
+
+  private fun ruleFailure(parsed: Parsed): String? {
+    val currency = settings.optString("currency", "SAR").uppercase(Locale.ROOT)
+    val min = settings.optDouble("minFare", Double.NaN)
+    val max = settings.optDouble("maxFare", Double.NaN)
+    val maxPickup = settings.optDouble("maxPickupMinutes", Double.NaN)
+    return when {
+      !validRules() -> "Check your saved ride rules"
+      parsed.currency != currency -> "Fare currency is ${parsed.currency}, expected $currency"
+      parsed.fare < min -> "Fare is below your minimum"
+      parsed.fare > max -> "Fare is above your maximum"
+      parsed.pickupMinutes > maxPickup -> "Pickup is over your time limit"
+      else -> null
+    }
   }
 
   private fun extractDestination(text: String, target: String): String? {
@@ -657,16 +672,20 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return null
   }
 
-  private fun findRejectNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+  private fun findRejectNode(node: AccessibilityNodeInfo, target: String): AccessibilityNodeInfo? {
     val labels = listOfNotNull(node.text, node.contentDescription).map { normalizeOfferText(it.toString()).trim().lowercase(Locale.ROOT) }
     val resourceId = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
     val explicitDecline = listOf("decline", "decline ride", "reject", "reject ride", "skip", "skip ride", "ignore", "not interested", "dismiss", "cancel request", "no thanks", "رفض", "رفض الطلب", "تخطي", "تخطي الرحلة", "تجاهل", "rechazar", "recusar", "refuser", "ablehnen", "odrzuć", "відхилити", "отклонить", "مسترد کریں").any { it in labels }
     val declineResource = listOf("decline_ride", "reject_ride", "skip_ride", "cancel_request", "dismiss_offer").any { resourceId.substringAfterLast('/') == it }
-    if ((explicitDecline || declineResource) && node.isVisibleToUser && node.isEnabled &&
+    val jeenyOfferClose = target == JEENY && (
+      listOf("close offer", "close ride offer", "close ride request", "dismiss offer", "dismiss ride request", "إغلاق العرض", "إغلاق طلب الرحلة").any { it in labels } ||
+      resourceId.substringAfterLast('/') in setOf("close_offer", "close_ride_offer", "close_ride_request", "btn_close_offer")
+    )
+    if ((explicitDecline || declineResource || jeenyOfferClose) && node.isVisibleToUser && node.isEnabled &&
         (node.isClickable || node.childCount == 0)) return node
     for (index in 0 until node.childCount) {
       val child = node.getChild(index) ?: continue
-      findRejectNode(child)?.let { return it }
+      findRejectNode(child, target)?.let { return it }
     }
     return null
   }
