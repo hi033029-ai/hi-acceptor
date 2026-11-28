@@ -7,7 +7,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
-import android.graphics.Rect
 import android.location.Geocoder
 import android.os.Build
 import android.os.Handler
@@ -49,7 +48,6 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private var handledOffer: Offer? = null
   private var pendingLookup: Offer? = null
   private var pendingAcceptance: PendingAcceptance? = null
-  private var lastTapAt = 0L
   private var lastOnlineAttemptAt = 0L
   private var lastGeocodeAt = 0L
   private var lastToastAt = 0L
@@ -77,12 +75,13 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     instance = this
     serviceConnected = true
     serviceInfo = (serviceInfo ?: AccessibilityServiceInfo()).apply {
-      eventTypes = AccessibilityEvent.TYPES_ALL_MASK
+      eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+        AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
       feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
       flags = flags or AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-      notificationTimeout = 50
-      // Receive all package events so diagnostics can prove the package name used by
-      // the installed Jeeny build. Ride actions remain strictly gated by JEENY below.
+      notificationTimeout = 0
+      // Window changes may be reported by Android instead of Jeeny.
       packageNames = null
     }
     showStatusToast("HI Acceptor connected")
@@ -104,50 +103,46 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   }
 
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-    if (event == null || event.packageName == null) return
+    if (event == null) return
+    val windowChanged = event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+    if (!windowChanged && event.packageName?.toString() != JEENY) return
     val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-    val eventPackage = event.packageName?.toString().orEmpty()
-    if (eventPackage.isBlank()) return
-    eventCount++
-    val primaryRoot = rootInActiveWindow?.takeIf { it.packageName?.toString() == JEENY }
-    if (primaryRoot == null || !prefs.getBoolean("operationEnabled", false)) {
+    if (!prefs.getBoolean("operationEnabled", false)) {
       activeOffer = null
       pendingAcceptance = null
       return
     }
-    if (eventPackage != JEENY) return
-
-    val sourceText = event.source?.let { collectText(it).joinToString(" | ").take(500) }.orEmpty()
-    if (sourceText.isNotBlank()) {
-      recordSeen(prefs, "Jeeny source text [${eventTypeName(event.eventType)}]: $sourceText")
+    val foreground = rootInActiveWindow
+    if (windowChanged) {
+      val previous = activeOffer
+      if (previous != null && visibleJeenyRoot(previous.windowId, foreground) == null) activeOffer = null
     }
+    val primaryRoot = visibleJeenyRoot(event.windowId, foreground) ?: return
+    val isForeground = foreground?.windowId == primaryRoot.windowId
+    eventCount++
 
     val allText = collectText(primaryRoot).joinToString(" | ").take(5000)
     val screen = classifyScreen(allText, listOf(primaryRoot))
-    if (screen != JeenyScreen.OFFER) activeOffer = null
-    confirmAcceptance(prefs, primaryRoot, screen)
+    if (screen != JeenyScreen.OFFER && activeOffer?.windowId == primaryRoot.windowId) activeOffer = null
+    if (pendingAcceptance?.offer?.windowId == primaryRoot.windowId) confirmAcceptance(prefs, primaryRoot, screen)
     if (screen == JeenyScreen.ACTIVE_TRIP) {
       lastActiveTripAt = SystemClock.elapsedRealtime()
       recordSeen(prefs, "[state=ACTIVE_TRIP] Ignored active trip")
       return
     }
     if (screen == JeenyScreen.OFFLINE_HOME) {
-      recordBottomRightControls(prefs, listOf(primaryRoot))
-      if (ensureOnline(primaryRoot)) return
+      if (isForeground && ensureOnline(primaryRoot)) return
       recordSeen(prefs, "[state=OFFLINE_HOME] No offer")
       return
     }
     if (screen != JeenyScreen.OFFER) {
-      if (screen == JeenyScreen.ONLINE_HOME) recordBottomRightControls(prefs, listOf(primaryRoot))
       recordSeen(prefs, "[state=${screen.name}] Ignored non-offer screen")
       return
     }
     val snapshot = Offer(primaryRoot.windowId, allText, prefs.getString("settings", null), prefs.getString("operationSession", null))
-    settings = readSettings(snapshot.settingsJson)
     val offer = activeOffer?.takeIf { it == snapshot } ?: snapshot.also { activeOffer = it }
-    if (offer === handledOffer || offer === pendingLookup || pendingAcceptance != null ||
-        SystemClock.elapsedRealtime() - lastTapAt < 2500L) return
-    showStatusToast("Scanning ride…", 1200L)
+    if (offer === handledOffer || offer === pendingLookup) return
+    settings = readSettings(offer.settingsJson)
     val candidate = parseDetails(allText)
     val parsed = candidate?.takeIf(::matchesRules)
     val excluded = readCircles("excludedAreas")
@@ -189,9 +184,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       mainHandler.post {
         if (pendingLookup !== offer) return@post
         pendingLookup = null
-        if (currentOfferRoot(offer, prefs) == null) return@post
         if (locations.isEmpty()) {
           if (excluded.isNotEmpty()) {
+            if (currentOfferRoot(offer, prefs) == null) return@post
             handledOffer = offer
             prefs.edit().putString("lastEvent", "Skipped: destination location was not uniquely resolved; excluded-area check could not be verified").apply()
           }
@@ -203,14 +198,23 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     }
   }
 
+  private fun visibleJeenyRoot(windowId: Int, foreground: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+    if (foreground != null && foreground.windowId == windowId) {
+      return foreground.takeIf { it.packageName?.toString() == JEENY }
+    }
+    val visibleWindows = windows.orEmpty()
+    val foregroundLayer = visibleWindows.firstOrNull { it.id == foreground?.windowId }?.layer ?: return null
+    val overlay = visibleWindows.firstOrNull { it.id == windowId && it.layer > foregroundLayer } ?: return null
+    return overlay.root?.takeIf { it.windowId == windowId && it.packageName?.toString() == JEENY }
+  }
+
   private fun currentOfferRoot(offer: Offer, prefs: SharedPreferences): AccessibilityNodeInfo? {
     if (!serviceConnected || !prefs.getBoolean("operationEnabled", false) ||
         activeOffer !== offer || handledOffer === offer ||
         prefs.getString("settings", null) != offer.settingsJson ||
         prefs.getString("operationSession", null) != offer.operationSession ||
         SystemClock.elapsedRealtime() - lastActiveTripAt < 5000L) return null
-    val root = rootInActiveWindow ?: return null
-    if (root.packageName?.toString() != JEENY || root.windowId != offer.windowId) return null
+    val root = visibleJeenyRoot(offer.windowId, rootInActiveWindow) ?: return null
     val text = collectText(root).joinToString(" | ").take(5000)
     return root.takeIf { text == offer.text && classifyScreen(text, listOf(root)) == JeenyScreen.OFFER }
   }
@@ -219,10 +223,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
     val root = currentOfferRoot(offer, prefs) ?: return
     handledOffer = offer
-    if (performNodeClick(findRejectNode(root))) {
-      lastTapAt = SystemClock.elapsedRealtime()
+    if (performNodeClick(findRejectNode(root), root.windowId)) {
       prefs.edit().putString("lastEvent", "Decline requested (unconfirmed): $reason").apply()
-      scheduleMapRecenter(offer.operationSession)
+      if (rootInActiveWindow?.windowId == offer.windowId) scheduleMapRecenter(offer.operationSession)
     } else {
       prefs.edit().putString("lastEvent", "Skipped: $reason; decline control unavailable").apply()
     }
@@ -233,7 +236,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     if (now - lastOnlineAttemptAt < 5000) return false
     if (root.packageName?.toString() != JEENY ||
         classifyScreen(collectText(root).joinToString(" | "), listOf(root)) != JeenyScreen.OFFLINE_HOME) return false
-    val clicked = performNodeClick(findGoOnlineNode(root))
+    val clicked = performNodeClick(findGoOnlineNode(root), root.windowId)
     if (clicked) {
       lastOnlineAttemptAt = now
       getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("lastEvent", "Jeeny online mode started").apply()
@@ -244,7 +247,6 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
 
   private fun completeDecision(offer: Offer, points: List<Pair<Double, Double>>) {
     val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-    if (currentOfferRoot(offer, prefs) == null) return
     settings = readSettings(offer.settingsJson)
     val currentText = offer.text
     val excluded = readCircles("excludedAreas")
@@ -258,6 +260,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       declineOffer(offer, "Offer matched excluded area '${excludedMatch.label}'")
       return
     }
+    val root = currentOfferRoot(offer, prefs) ?: return
     if (excluded.isNotEmpty() && points.isEmpty()) {
       prefs.edit().putString("lastEvent", "Skipped: excluded-area location was not verified").apply()
       return
@@ -270,11 +273,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
 
     val point = points.firstOrNull()
     val isPreferred = point != null && preferred != null && insideCircle(point.first, point.second, preferred)
-    val root = currentOfferRoot(offer, prefs) ?: return
     handledOffer = offer
-    if (performNodeClick(findAcceptNode(root))) {
-      lastTapAt = SystemClock.elapsedRealtime()
-      pendingAcceptance = PendingAcceptance(offer, lastTapAt + 5000L, preferred?.label?.takeIf { isPreferred })
+    if (performNodeClick(findAcceptNode(root), root.windowId)) {
+      pendingAcceptance = PendingAcceptance(offer, SystemClock.elapsedRealtime() + 5000L, preferred?.label?.takeIf { isPreferred })
       prefs.edit().putString("lastEvent", "Accept requested (unconfirmed)").apply()
     } else {
       prefs.edit().putString("lastEvent", "Skipped: accept control unavailable").apply()
@@ -314,7 +315,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       val text = collectText(root).joinToString(" | ").take(5000)
       val state = classifyScreen(text, listOf(root))
       if (state != JeenyScreen.ONLINE_HOME) return@postDelayed
-      if (performNodeClick(findMapRecenterNode(root))) recentered = true
+      if (performNodeClick(findMapRecenterNode(root), root.windowId)) recentered = true
     }, delay) }
   }
 
@@ -331,10 +332,10 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return null
   }
 
-  private fun performNodeClick(node: AccessibilityNodeInfo?): Boolean {
+  private fun performNodeClick(node: AccessibilityNodeInfo?, windowId: Int): Boolean {
     var current = node
     while (current != null) {
-      if (current.packageName?.toString() != JEENY) return false
+      if (current.packageName?.toString() != JEENY || current.windowId != windowId) return false
       if (current.isClickable) {
         return current.isVisibleToUser && current.isEnabled && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
       }
@@ -498,21 +499,6 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return own + children
   }
 
-  private fun recordBottomRightControls(prefs: SharedPreferences, roots: List<AccessibilityNodeInfo>) {
-    val width = resources.displayMetrics.widthPixels
-    val height = resources.displayMetrics.heightPixels
-    val controls = mutableListOf<String>()
-    fun visit(node: AccessibilityNodeInfo) {
-      val bounds = Rect().also { node.getBoundsInScreen(it) }
-      if (node.isClickable && bounds.centerX() >= width / 2 && bounds.centerY() >= height / 2) {
-        controls += "${node.className}|${node.contentDescription ?: node.text ?: ""}|${node.viewIdResourceName ?: ""}|${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}"
-      }
-      for (index in 0 until node.childCount) node.getChild(index)?.let(::visit)
-    }
-    roots.forEach(::visit)
-    if (controls.isNotEmpty()) recordSeen(prefs, "[state=HOME] bottom-right controls: ${controls.distinct().take(12).joinToString(" || ")}")
-  }
-
   private fun findGoOnlineNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
     val label = sequenceOf(node.text?.toString(), node.contentDescription?.toString()).filterNotNull().joinToString(" ").lowercase(Locale.ROOT)
     val goOnline = listOf("go online", "start accepting", "start accepting rides", "start work", "بدء العمل", "بدء استقبال الرحلات", "تشغيل").any(label::contains)
@@ -561,15 +547,6 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     if (now - lastSeenWriteAt < 1000) return
     lastSeenWriteAt = now
     prefs.edit().putString("lastSeen", "$note [events: $eventCount]").apply()
-  }
-
-  private fun eventTypeName(type: Int): String = when (type) {
-    AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> "NOTIFICATION_STATE_CHANGED(64)"
-    AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "WINDOW_STATE_CHANGED(32)"
-    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> "WINDOW_CONTENT_CHANGED(2048)"
-    AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> "VIEW_TEXT_CHANGED(16)"
-    AccessibilityEvent.TYPE_VIEW_CLICKED -> "VIEW_CLICKED(1)"
-    else -> type.toString()
   }
 
   private fun recordOutcome(prefs: SharedPreferences, accepted: Boolean) {
