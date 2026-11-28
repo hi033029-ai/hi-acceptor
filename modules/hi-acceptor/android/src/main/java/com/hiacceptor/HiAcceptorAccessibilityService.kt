@@ -55,7 +55,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private var pendingLookup: Offer? = null
   private var pendingAcceptance: PendingAcceptance? = null
   private var onlineRequestedSession: String? = null
-  private var onlineClickSession: String? = null
+  private var onlineConfirmedSession: String? = null
+  private var onlineClicksSent = 0
+  private var lastOnlineActionAt = 0L
   private var recenterSession: String? = null
   private val periodicRecenter = object : Runnable {
     override fun run() {
@@ -129,12 +131,14 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       val session = getSharedPreferences(PREFS, MODE_PRIVATE).getString("operationSession", null) ?: return@post
       if (!isJeenySession(session)) return@post
       onlineRequestedSession = session
+      onlineClicksSent = 0
+      lastOnlineActionAt = 0L
       startRecenterTimer(session)
       val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
       prefs.edit().putString("lastEvent", "Waiting for Jeeny to open").apply()
-      for (delay in listOf(0L, 500L, 1500L, 3000L)) {
+      for (delay in listOf(0L, 500L, 1500L, 3000L, 5000L, 8000L)) {
         mainHandler.postDelayed({
-          if (onlineClickSession != session && isJeenySession(session)) {
+          if (onlineConfirmedSession != session && isJeenySession(session)) {
             val root = foregroundDriverRoot(JEENY)
             if (root == null) {
               prefs.edit().putString("lastEvent", "Jeeny screen is not visible to Android Accessibility").apply()
@@ -223,10 +227,19 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       return
     }
     if (screen == DriverScreen.OFFLINE_HOME) {
-      if (target == JEENY && isForeground && operationSession != null && ensureOnline(primaryRoot, operationSession)) return
-      prefs.edit().putString("lastEvent", "Jeeny is offline. Go Online control did not respond.").apply()
+      if (target == JEENY && isForeground && operationSession != null) ensureOnline(primaryRoot, operationSession)
       recordSeen(prefs, "[state=OFFLINE_HOME] No offer")
       return
+    }
+    if (target == JEENY && isForeground && operationSession != null &&
+        onlineRequestedSession == operationSession && onlineClicksSent > 0 && onlineConfirmedSession != operationSession &&
+        (screen == DriverScreen.OFFER || collectText(primaryRoot).any { isOnlineLabel(it) })) {
+      onlineConfirmedSession = operationSession
+      prefs.edit().putString("lastEvent", "Jeeny is online").apply()
+      if (screen == DriverScreen.ONLINE_HOME) {
+        recordSeen(prefs, "[state=ONLINE_HOME]")
+        return
+      }
     }
     if (screen != DriverScreen.OFFER) {
       if (screen == DriverScreen.ONLINE_HOME) {
@@ -339,14 +352,46 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     }
   }
 
-  private fun ensureOnline(root: AccessibilityNodeInfo, session: String): Boolean {
-    if (onlineRequestedSession != session || onlineClickSession == session || !isJeenySession(session) ||
-        root.packageName?.toString() != JEENY ||
-        classifyScreen(collectText(root).joinToString(" | "), listOf(root)) != DriverScreen.OFFLINE_HOME) return false
-    if (!performNodeClick(findGoOnlineNode(root), root.windowId)) return false
-    onlineClickSession = session
-    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("lastEvent", "Jeeny Go Online requested").apply()
-    return true
+  private fun ensureOnline(root: AccessibilityNodeInfo, session: String) {
+    if (onlineRequestedSession != session || onlineConfirmedSession == session || !isJeenySession(session)) return
+    val now = SystemClock.elapsedRealtime()
+    if (lastOnlineActionAt != 0L && now - lastOnlineActionAt < 3000L) return
+    val current = foregroundDriverRoot(JEENY)?.takeIf { it.windowId == root.windowId } ?: return
+    if (classifyScreen(collectText(current).joinToString(" | "), listOf(current)) != DriverScreen.OFFLINE_HOME) return
+    val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+    if (onlineClicksSent >= 2) {
+      prefs.edit().putString("lastEvent", "Go Online was sent twice. Jeeny still shows Offline.").apply()
+      return
+    }
+    lastOnlineActionAt = now
+    val control = findGoOnlineNode(current)
+    if (control == null) {
+      prefs.edit().putString("lastEvent", "Jeeny is offline. Go Online is unavailable to Accessibility.").apply()
+      return
+    }
+    if (!clickGoOnlineControl(control, current.windowId)) {
+      prefs.edit().putString("lastEvent", "Jeeny is offline. Android did not accept the Go Online click.").apply()
+      return
+    }
+    onlineClicksSent++
+    prefs.edit().putString("lastEvent", "Go Online sent. Waiting for Jeeny to confirm.").apply()
+  }
+
+  private fun clickGoOnlineControl(control: AccessibilityNodeInfo, windowId: Int): Boolean {
+    var node: AccessibilityNodeInfo? = control
+    // A button can expose its label on a child and ACTION_CLICK on its wrapper.
+    repeat(3) {
+      val candidate = node ?: return false
+      if (candidate.windowId != windowId || candidate.packageName?.toString() != JEENY ||
+          !candidate.isVisibleToUser || !candidate.isEnabled) return false
+      val supportsClick = candidate.isClickable ||
+        candidate.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+      if (supportsClick && candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+      val parent = candidate.parent ?: return false
+      if (parent.childCount != 1 && !isGoOnlineControl(parent)) return false
+      node = parent
+    }
+    return false
   }
 
   private fun completeDecision(offer: Offer, points: List<Pair<Double, Double>>) {
@@ -526,9 +571,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     if (activeMarkers.any(normalized::contains)) return DriverScreen.ACTIVE_TRIP
 
     val offlineLabel = normalized.contains("you're offline") || normalized.contains("you’re offline") || normalized.contains("غير متصل")
-    val onlineAction = roots.any { findGoOnlineNode(it) != null }
-    val offline = offlineLabel && onlineAction
-    if (offline) return DriverScreen.OFFLINE_HOME
+    if (offlineLabel) return DriverScreen.OFFLINE_HOME
 
     val hasMoney = localizedMoney.containsMatchIn(allText) ||
       (roots.any { it.packageName?.toString() == JEENY } && jeenySaudiFare(allText) != null)
@@ -649,11 +692,18 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private fun normalizedControlLabel(value: CharSequence): String =
     normalizeOfferText(value.toString()).trim().lowercase(Locale.ROOT).replace(Regex("""\s+"""), " ")
 
-  private fun findGoOnlineNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+  private fun isOnlineLabel(value: CharSequence): Boolean =
+    normalizedControlLabel(value) in setOf("online", "on", "you're online", "you’re online", "متصل", "أنت متصل")
+
+  private fun isGoOnlineControl(node: AccessibilityNodeInfo): Boolean {
     val labels = listOfNotNull(node.text, node.contentDescription).map(::normalizedControlLabel)
     val goOnline = listOf("go online", "start accepting", "start accepting rides", "start work", "بدء العمل", "بدء استقبال الرحلات", "تشغيل").any { it in labels }
     val resourceId = node.viewIdResourceName?.substringAfterLast('/')
-    if ((goOnline || resourceId in setOf("go_online", "go_online_button", "btn_go_online")) && node.isVisibleToUser && node.isEnabled && (node.isClickable || node.childCount == 0)) return node
+    return goOnline || resourceId in setOf("go_online", "go_online_button", "btn_go_online")
+  }
+
+  private fun findGoOnlineNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    if (isGoOnlineControl(node) && node.isVisibleToUser && node.isEnabled) return node
     for (index in 0 until node.childCount) {
       val child = node.getChild(index) ?: continue
       findGoOnlineNode(child)?.let { return it }
