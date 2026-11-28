@@ -6,7 +6,7 @@ import { ScreenContainer } from "@/components/screen-container";
 import { AreaPicker } from "@/components/AreaPicker";
 import { ServiceStatusBanner } from "@/components/ServiceStatusBanner";
 import { getNativeStatus, hasNativeAcceptor, isAccessibilityEnabled, launchDriverApp, openAccessibilitySettings, openAppSettings, saveNativeSettings, setOperationEnabled } from "@/lib/hi-acceptor-native";
-import { DEFAULT_SETTINGS, DRIVER_APPS, MAX_EXCLUDED_AREAS, createArea, loadOperationEnabled, loadSettings, saveOperationEnabled, saveSettings, type StoredSettings } from "@/lib/hi-acceptor-store";
+import { DEFAULT_SETTINGS, DRIVER_APPS, MAX_EXCLUDED_AREAS, createArea, loadOperationEnabled, loadSettings, normalizeRuleNumber, saveOperationEnabled, saveSettings, type StoredSettings } from "@/lib/hi-acceptor-store";
 import type { AreaCircle } from "@/lib/ride-rules";
 import { languageNames, loadLanguage, saveLanguage, translations, type AppLanguage } from "@/lib/i18n";
 
@@ -176,6 +176,10 @@ export default function HomeScreen() {
   };
 
   const save = async () => {
+    if (!/^[A-Z]{3}$/.test(settingsRef.current.currency)) {
+      Alert.alert("Set your fare currency", "Enter a three-letter currency code such as SAR, EUR, or GBP.");
+      return false;
+    }
     if (!validRules) {
       Alert.alert("Complete your ride rules", "Set a minimum fare, a higher maximum fare, and a pickup-time limit before saving.");
       return false;
@@ -310,10 +314,10 @@ export default function HomeScreen() {
 
       <View style={card}><Text style={title}>{text.rideCriteria}</Text><Text style={helper}>{text.criteriaHelp} Otherwise it is skipped or declined when the driver app exposes a clear decline control.</Text>
         <Text style={label}>{text.driverApp}</Text><View style={{ flexDirection: "row" }}>{(["jeeny", "bolt"] as const).map((app) => <Choice key={app} label={DRIVER_APPS[app].label} selected={settings.targetApp === app} onPress={() => update("targetApp", app)} />)}</View>
-        <Text style={label}>{text.regionCurrency}</Text><View style={{ flexDirection: "row" }}><Choice label="Saudi Arabia · SAR" selected onPress={() => { update("region", "SA"); update("currency", "SAR"); }} /></View>
-        <Field label={`${text.minFare} (${settings.currency})`} value={settings.minFare ? String(settings.minFare) : ""} placeholder="0" onChange={(value) => update("minFare", Number(value) || 0)} />
-        <Field label={`${text.maxFare} (${settings.currency})`} value={settings.maxFare ? String(settings.maxFare) : ""} placeholder="0" onChange={(value) => update("maxFare", Number(value) || 0)} />
-        <Field label={text.maxPickup} value={String(settings.maxPickupMinutes)} placeholder="5" onChange={(value) => update("maxPickupMinutes", Number(value) || 0)} />
+        <Text style={label}>{text.regionCurrency}</Text><TextInput value={settings.currency} placeholder="SAR" autoCapitalize="characters" autoCorrect={false} maxLength={3} onChangeText={(value) => update("currency", value.toUpperCase().replace(/[^A-Z]/g, ""))} style={input} />
+        <Field label={`${text.minFare} (${settings.currency})`} value={settings.minFare ? String(settings.minFare) : ""} placeholder="0" onChange={(value) => update("minFare", Number(normalizeRuleNumber(value)) || 0)} />
+        <Field label={`${text.maxFare} (${settings.currency})`} value={settings.maxFare ? String(settings.maxFare) : ""} placeholder="0" onChange={(value) => update("maxFare", Number(normalizeRuleNumber(value)) || 0)} />
+        <Field label={text.maxPickup} value={String(settings.maxPickupMinutes)} placeholder="5" onChange={(value) => update("maxPickupMinutes", Number(normalizeRuleNumber(value)) || 0)} />
       </View>
 
       <View style={card}><View style={rowBetween}><Text style={title}>{text.exclude}</Text><Text style={{ color: tealDark, fontWeight: "900" }}>{settings.excludedAreas.length}/{MAX_EXCLUDED_AREAS}</Text></View><Text style={helper}>{text.excludeHelp}</Text>

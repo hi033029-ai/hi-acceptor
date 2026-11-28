@@ -26,12 +26,19 @@ const SETTINGS_KEY = "hiaccept.settings.v2";
 const ACTIVITY_KEY = "hiaccept.activity.v1";
 const ENABLED_KEY = "hiaccept.enabled.v1";
 
+export function normalizeRuleNumber(value: string) {
+  return value
+    .replace(/[٠-٩۰-۹]/g, (digit) => String(digit.charCodeAt(0) - (digit >= "۰" ? 0x06f0 : 0x0660)))
+    .replace(/٬/g, "")
+    .replace(/[٫,]/g, ".");
+}
+
 function normalizeAreas(settings: StoredSettings): StoredSettings {
   return {
     ...settings,
     targetApp: settings.targetApp === "bolt" ? "bolt" : "jeeny",
     region: "SA",
-    currency: "SAR",
+    currency: typeof settings.currency === "string" ? settings.currency : "SAR",
     excludedAreas: Array.isArray(settings.excludedAreas) ? settings.excludedAreas.slice(0, MAX_EXCLUDED_AREAS) : [],
     preferredArea: settings.preferredArea ?? null,
   };

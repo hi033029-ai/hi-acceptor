@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Alert, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { ScreenContainer } from "@/components/screen-container";
 import { AreaPicker } from "@/components/AreaPicker";
-import { DEFAULT_SETTINGS, DRIVER_APPS, MAX_EXCLUDED_AREAS, createArea, loadSettings, saveSettings, type StoredSettings } from "@/lib/hi-acceptor-store";
+import { DEFAULT_SETTINGS, DRIVER_APPS, MAX_EXCLUDED_AREAS, createArea, loadSettings, normalizeRuleNumber, saveSettings, type StoredSettings } from "@/lib/hi-acceptor-store";
 import { saveNativeSettings } from "@/lib/hi-acceptor-native";
 import type { AreaCircle } from "@/lib/ride-rules";
 
@@ -38,6 +38,10 @@ export default function RulesScreen() {
   };
   const removeExcluded = (id: string) => update("excludedAreas", settings.excludedAreas.filter((area) => area.id !== id));
   const commit = async () => {
+    if (!/^[A-Z]{3}$/.test(settings.currency)) {
+      Alert.alert("Set your fare currency", "Enter a three-letter currency code such as SAR, EUR, or GBP.");
+      return;
+    }
     if (!Number.isFinite(settings.minFare) || !Number.isFinite(settings.maxFare) || settings.minFare < 0 || settings.maxFare <= settings.minFare || settings.maxPickupMinutes <= 0) {
       Alert.alert("Set your fare and time limits", "Enter a minimum fare and a higher maximum fare. Pickup time must be more than zero."); return;
     }
@@ -55,9 +59,9 @@ export default function RulesScreen() {
       <Text style={{ color: muted, marginTop: 5, marginBottom: 17 }}>You choose both fare bounds and draw your own areas in HI Acceptor.</Text>
       <View style={card}>
         <Text style={title}>Your fare range · {settings.currency}</Text>
-        <Field label="YOUR MINIMUM FARE" placeholder="Enter minimum" value={settings.minFare ? String(settings.minFare) : ""} onChange={(v) => update("minFare", v === "" ? 0 : Number(v))} />
-        <Field label="YOUR MAXIMUM FARE" placeholder="Enter maximum" value={settings.maxFare ? String(settings.maxFare) : ""} onChange={(v) => update("maxFare", v === "" ? 0 : Number(v))} />
-        <Field label="MAXIMUM PICKUP TIME (MINUTES)" value={String(settings.maxPickupMinutes)} onChange={(v) => update("maxPickupMinutes", Number(v) || 0)} />
+        <Field label="YOUR MINIMUM FARE" placeholder="Enter minimum" value={settings.minFare ? String(settings.minFare) : ""} onChange={(v) => update("minFare", v === "" ? 0 : Number(normalizeRuleNumber(v)))} />
+        <Field label="YOUR MAXIMUM FARE" placeholder="Enter maximum" value={settings.maxFare ? String(settings.maxFare) : ""} onChange={(v) => update("maxFare", v === "" ? 0 : Number(normalizeRuleNumber(v)))} />
+        <Field label="MAXIMUM PICKUP TIME (MINUTES)" value={String(settings.maxPickupMinutes)} onChange={(v) => update("maxPickupMinutes", Number(normalizeRuleNumber(v)) || 0)} />
         <Text style={helper}>There is no preset 12–80 range. Enter both values; the endpoints are included. Until a valid range is saved, automation stays off.</Text>
       </View>
       <View style={card}>
@@ -65,6 +69,7 @@ export default function RulesScreen() {
         <Text style={label}>THIS CHOICE ONLY SELECTS WHICH DRIVER APP TO MONITOR. YOUR AREAS ARE MANAGED BELOW IN HI ACCEPTOR.</Text>
         <View style={{ flexDirection: "row", gap: 9, marginTop: 8 }}>
           {(["jeeny", "bolt"] as const).map((app) => <Choice key={app} label={DRIVER_APPS[app].label} selected={settings.targetApp === app} onPress={() => update("targetApp", app)} />)}
+          <Field label="Fare currency code" value={settings.currency} placeholder="SAR" onChange={(value) => update("currency", value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 3))} keyboardType="default" />
         </View>
       </View>
       <View style={card}>
@@ -101,8 +106,8 @@ const title = { color: ink, fontSize: 16, fontWeight: "800" as const };
 const label = { color: muted, fontSize: 10, fontWeight: "800" as const, letterSpacing: 0.6, marginTop: 17 };
 const helper = { color: muted, fontSize: 12, lineHeight: 18, marginTop: 8 };
 const rowBetween = { flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "space-between" as const };
-function Field({ label: fieldLabel, value, placeholder, onChange }: { label: string; value: string; placeholder?: string; onChange: (value: string) => void }) {
-  return <View><Text style={label}>{fieldLabel}</Text><TextInput value={value} placeholder={placeholder} onChangeText={onChange} keyboardType="decimal-pad" textAlignVertical="center" style={{ borderWidth: 1, borderColor: border, borderRadius: 12, padding: 12, marginTop: 7, color: ink }} /></View>;
+function Field({ label: fieldLabel, value, placeholder, onChange, keyboardType = "decimal-pad" }: { label: string; value: string; placeholder?: string; keyboardType?: "decimal-pad" | "default"; onChange: (value: string) => void }) {
+  return <View><Text style={label}>{fieldLabel}</Text><TextInput value={value} placeholder={placeholder} onChangeText={onChange} keyboardType={keyboardType} textAlignVertical="center" style={{ borderWidth: 1, borderColor: border, borderRadius: 12, padding: 12, marginTop: 7, color: ink }} /></View>;
 }
 function Choice({ label: choiceLabel, selected, onPress }: { label: string; selected: boolean; onPress: () => void }) {
   return <Pressable onPress={onPress} style={{ flex: 1, paddingVertical: 11, paddingHorizontal: 8, borderRadius: 12, borderColor: selected ? teal : border, borderWidth: 1, backgroundColor: selected ? "#E2F5F1" : "white", alignItems: "center" }}><Text style={{ color: selected ? "#087D70" : ink, fontSize: 12, fontWeight: "700", textAlign: "center" }}>{choiceLabel}</Text></Pressable>;

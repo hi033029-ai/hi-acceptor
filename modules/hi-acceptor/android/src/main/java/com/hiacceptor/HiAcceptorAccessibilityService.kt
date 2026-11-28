@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Currency
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -59,18 +60,26 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private var lastSeenWriteAt = 0L
   private var lastActiveTripAt = 0L
   private var eventCount = 0
-  private val moneyRegex = Regex(
-    "(?:(?:﷼|SAR|SR|ر\\.?\\s?س|ريال)\\s*\\d+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?\\s*(?:﷼|SAR|SR|ر\\.?\\s?س|ريال))",
+  private val currencyAliases = mapOf(
+    "SR" to "SAR", "﷼" to "SAR", "ر.س" to "SAR", "ر.س." to "SAR", "ريال سعودي" to "SAR",
+    "د.أ" to "JOD", "د.إ" to "AED", "€" to "EUR", "£" to "GBP",
+    "zł" to "PLN", "Kč" to "CZK", "Ft" to "HUF", "lei" to "RON",
+    "₹" to "INR", "₦" to "NGN", "₴" to "UAH", "₺" to "TRY"
+  )
+  private val currencyCodes = Currency.getAvailableCurrencies().map { it.currencyCode }.toSet()
+  private val currencyToken = (currencyCodes + currencyAliases.keys).sortedByDescending(String::length)
+    .joinToString("|", prefix = "(?:", postfix = ")") { Regex.escape(it) }
+  private val fareAmount = """[0-9]+(?:[., ][0-9]+)*"""
+  private val localizedMoney = Regex(
+    """(?<![\p{L}\p{N}.,+−-])(?:($currencyToken)\s*($fareAmount)|($fareAmount)\s*($currencyToken))(?![\p{L}\p{N}.,])""",
     RegexOption.IGNORE_CASE
   )
-  private val moneyCaptureRegex = Regex(
-    "(?:(﷼|SAR|SR|ر\\.?\\s?س|ريال)\\s*(\\d+(?:[.,]\\d{1,2})?)|(\\d+(?:[.,]\\d{1,2})?)\\s*(﷼|SAR|SR|ر\\.?\\s?س|ريال))",
-    RegexOption.IGNORE_CASE
-  )
-  private val etaRegex = Regex(
-    "\\d+(?:[.,]\\d{1,2})?\\s*(?:min|mins|minute|minutes|دقيقة|دقائق|د)(?![\\p{L}])",
-    RegexOption.IGNORE_CASE
-  )
+  private val minuteUnit = """(?:minutes?|mins?|minutos?|Minuten?|minut(?:es|os|y)?|perc|хв(?:илин[аи]?)?|мин(?:ут[аы]?)?|دقيقة|دقائق|منٹ|د)"""
+  private val etaRegex = Regex("""\d+(?:[.,]\d{1,2})?\s*$minuteUnit(?![\p{L}])""", RegexOption.IGNORE_CASE)
+  private val pickupLabel = """(?:pick[- ]?up(?: time)?|وقت الاستلام|وقت الوصول|استلام|tiempo de recogida|recogida|embarque|tempo de recolha|prise en charge|abholung|abholzeit|odbiór|czas odbioru|час подачі|وقتِ پک اپ)"""
+  private val pickupDuration = """(\d+(?:[.,]\d{1,2})?)\s*$minuteUnit"""
+  private val pickupBefore = Regex("""(?:^|\|)\s*$pickupLabel\s*[:：]?\s*(?:\|\s*)?$pickupDuration\s*(?=\||$)""", RegexOption.IGNORE_CASE)
+  private val pickupAfter = Regex("""(?:^|\|)\s*$pickupDuration\s+(?:to\s+pick[- ]?up|hasta la recogida|avant la prise en charge)\s*(?=\||$)""", RegexOption.IGNORE_CASE)
   private var settings = JSONObject()
   private val geocoderExecutor = Executors.newSingleThreadExecutor()
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -153,21 +162,20 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     if (offer === handledOffer || offer === pendingLookup) return
     settings = readSettings(offer.settingsJson)
     val candidate = parseDetails(allText, target)
-    if (target == BOLT && candidate == null) {
-      prefs.edit().putString("lastEvent", "Skipped: Bolt fare or pickup time was unclear").apply()
+    if (candidate == null) {
+      prefs.edit().putString("lastEvent", "Skipped: fare, currency, or pickup time was unclear").apply()
       return
     }
-    val parsed = candidate?.takeIf(::matchesRules)
+    val expectedCurrency = settings.optString("currency", "SAR")
+    if (candidate.currency != expectedCurrency) {
+      prefs.edit().putString("lastEvent", "Skipped: offer currency does not match $expectedCurrency").apply()
+      return
+    }
     val excluded = readCircles("excludedAreas")
     val preferred = readCircle(settings.optJSONObject("preferredArea"))
-    val destinationQuery = parsed?.destination ?: extractDestination(allText, target)
-    if (candidate != null && parsed == null) {
+    val destinationQuery = candidate.destination
+    if (!matchesRules(candidate)) {
       declineOffer(offer, "Ride does not meet your saved fare, pickup-time, currency, or destination rules")
-      return
-    }
-    if (parsed == null && excluded.isEmpty()) {
-      val reason = evaluateReason(allText)
-      if (reason.isNotBlank()) prefs.edit().putString("lastEvent", "Skipped: $reason").apply()
       return
     }
     val now = SystemClock.elapsedRealtime()
@@ -182,8 +190,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       else completeDecision(offer, emptyList())
       return
     }
-    if (destinationQuery.isNullOrBlank()) {
-      prefs.edit().putString("lastEvent", "Skipped: destination name could not be identified for area matching").apply()
+    if (destinationQuery.isBlank()) {
+      if (excluded.isEmpty()) completeDecision(offer, emptyList())
+      else prefs.edit().putString("lastEvent", "Skipped: destination name could not be identified for area matching").apply()
       return
     }
     if (pendingLookup != null || now - lastGeocodeAt < 1000) return
@@ -359,50 +368,55 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return false
   }
 
-  private fun parseDetails(text: String, target: String): Parsed? {
-    if (target == BOLT) return parseBoltOffer(text)
-    val fareRegex = Regex("(?:fare|price|earnings|you['’]?ll\\s+earn|السعر|قيمة الرحلة)[^0-9﷼]{0,36}(?:﷼|SAR|SR|ر\\.س)?\\s*(\\d+(?:[.,]\\d{1,2})?)\\s*(﷼|SAR|SR|ر\\.س)?", RegexOption.IGNORE_CASE)
-    val pickupRegex = Regex("(?:(?:pickup|pick-up|arrival|arrive|to pickup|وقت الوصول|وقت الاستلام)\\D{0,20}(\\d+(?:[.,]\\d{1,2})?)\\s*(?:min|mins|minute|minutes|دقيقة|دقائق)|(?:^|[|])\\s*(\\d+(?:[.,]\\d{1,2})?)\\s*(?:min|mins|minute|minutes)\\s*(?:away)?)", RegexOption.IGNORE_CASE)
-    var amountText: String? = null
-    var currencyToken = ""
-    val keyed = fareRegex.find(text)
-    if (keyed != null) {
-      amountText = keyed.groupValues[1]
-      currencyToken = when {
-        keyed.groupValues[2].isNotBlank() -> keyed.groupValues[2]
-        keyed.value.contains("﷼") || keyed.value.contains("SAR", true) || keyed.value.contains("SR", true) || keyed.value.contains("ر.س") || keyed.value.contains("you'll", true) || keyed.value.contains("you’ll", true) -> "SAR"
-        else -> ""
+  private fun normalizeOfferText(text: String): String = buildString {
+    for (character in text) {
+      val digit = Character.digit(character, 10)
+      when {
+        digit >= 0 -> append(digit)
+        character == '٫' -> append('.')
+        character == '٬' -> append(',')
+        character == '\u00a0' || character == '\u202f' -> append(' ')
+        Character.getType(character) == Character.FORMAT.toInt() -> Unit
+        else -> append(character)
       }
     }
-    if (amountText == null || currencyToken.isBlank()) {
-      val money = moneyCaptureRegex.find(text) ?: return null
-      amountText = money.groupValues[2].ifBlank { money.groupValues[3] }
-      currencyToken = money.groupValues[1].ifBlank { money.groupValues[4] }
-    }
-    if (currencyToken.isBlank()) return null
-    val amount = (amountText ?: return null).replace(',', '.').toDoubleOrNull() ?: return null
-    val pickup = pickupRegex.find(text)
-    val etaText = pickup?.groupValues?.drop(1)?.firstOrNull(String::isNotBlank)
-      ?: Regex("(\\d+(?:[.,]\\d{1,2})?)\\s*(?:min|mins|minute|minutes|دقيقة|دقائق)", RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)
-      ?: return null
-    val eta = etaText.replace(',', '.').toDoubleOrNull() ?: return null
-    val destination = extractDestination(text, target).orEmpty()
-    return Parsed(amount, normalizeCurrency(currencyToken), eta, destination)
   }
 
-  private fun parseBoltOffer(text: String): Parsed? {
-    val amounts = moneyCaptureRegex.findAll(text).mapNotNull { match ->
-      match.groupValues[2].ifBlank { match.groupValues[3] }.replace(',', '.').toDoubleOrNull()
+  private fun parseFareAmount(raw: String, currencyCode: String): Double? {
+    val separators = raw.filter { it == '.' || it == ',' }
+    val lastSeparator = raw.indexOfLast { it == '.' || it == ',' }
+    val precision = Currency.getInstance(currencyCode).defaultFractionDigits
+    val trailingDigits = raw.length - lastSeparator - 1
+    if (lastSeparator >= 0 && trailingDigits == 3 && precision >= 3 && separators.length == 1 && ' ' !in raw) return null
+    val decimal = lastSeparator >= 0 && trailingDigits in 1..precision
+    val whole = if (decimal) raw.substring(0, lastSeparator) else raw
+    val groups = whole.split('.', ',', ' ')
+    if (groups.any(String::isEmpty) || (groups.size > 1 &&
+        (groups.first().length !in 1..3 || groups.drop(1).any { it.length != 3 }))) return null
+    if (decimal && separators.dropLast(1).contains(raw[lastSeparator])) return null
+    val fraction = if (decimal) "." + raw.substring(lastSeparator + 1) else ""
+    return (groups.joinToString("") + fraction).toDoubleOrNull()?.takeIf { it.isFinite() }
+  }
+
+  private fun parseDetails(text: String, target: String): Parsed? {
+    val fares = localizedMoney.findAll(text).map { match ->
+      val token = match.groupValues[1].ifBlank { match.groupValues[4] }
+      val code = currencyAliases.entries.firstOrNull { it.key.equals(token, ignoreCase = true) }?.value
+        ?: token.uppercase(Locale.ROOT)
+      val amount = parseFareAmount(match.groupValues[2].ifBlank { match.groupValues[3] }, code)
+      code to amount
     }.distinct().toList()
-    val fare = amounts.singleOrNull() ?: return null
-    val pickupLabel = """(?:pick[- ]?up(?: time)?|وقت الاستلام|وقت الوصول)"""
-    val duration = """(\d+(?:[.,]\d{1,2})?)\s*(?:minutes?|mins?|دقيقة|دقائق)"""
-    val pickupBefore = Regex("""(?:^|\|)\s*$pickupLabel\s*[:：]?\s*$duration\s*(?=\||$)""", RegexOption.IGNORE_CASE)
-    val pickupAfter = Regex("""(?:^|\|)\s*$duration\s+to\s+pick[- ]?up\s*(?=\||$)""", RegexOption.IGNORE_CASE)
-    val pickup = (pickupBefore.findAll(text) + pickupAfter.findAll(text))
-      .mapNotNull { it.groupValues[1].replace(',', '.').toDoubleOrNull() }
-      .distinct().singleOrNull() ?: return null
-    return Parsed(fare, "SAR", pickup, extractDestination(text, BOLT).orEmpty())
+    val (currency, amount) = fares.singleOrNull() ?: return null
+    val fare = amount ?: return null
+    val pickupValues = (pickupBefore.findAll(text) + pickupAfter.findAll(text))
+      .mapNotNull { it.groupValues[1].replace(',', '.').toDoubleOrNull() }.distinct().toList()
+    val pickup = pickupValues.singleOrNull()
+      ?: if (pickupValues.isEmpty() && target == JEENY && currency == "SAR") {
+        // Some Jeeny cards only expose the ETA as a standalone duration.
+        etaRegex.findAll(text).map { it.value.takeWhile { char -> char.isDigit() || char == '.' || char == ',' } }
+          .mapNotNull { it.replace(',', '.').toDoubleOrNull() }.distinct().singleOrNull()
+      } else null
+    return Parsed(fare, currency, pickup ?: return null, extractDestination(text, target).orEmpty())
   }
 
   private fun classifyScreen(allText: String, roots: List<AccessibilityNodeInfo>): DriverScreen {
@@ -418,7 +432,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     val offline = offlineLabel && onlineAction
     if (offline) return DriverScreen.OFFLINE_HOME
 
-    val hasMoney = moneyRegex.containsMatchIn(allText)
+    val hasMoney = localizedMoney.containsMatchIn(allText)
     val hasMinutes = etaRegex.containsMatchIn(allText)
     val hasAccept = roots.any { findAcceptNode(it) != null }
     if (hasMoney && hasMinutes && hasAccept) return DriverScreen.OFFER
@@ -437,16 +451,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return min.isFinite() && max.isFinite() && max > min && parsed.fare >= min && parsed.fare <= max && parsed.pickupMinutes <= maxPickup
   }
 
-  private fun evaluateReason(text: String): String {
-    if (settings.optDouble("maxFare", 0.0) <= settings.optDouble("minFare", 0.0)) return "minimum and maximum fare must be set"
-    if (!Regex("(?:fare|price|earnings|you['’]?ll\\s+earn|السعر|قيمة الرحلة)", RegexOption.IGNORE_CASE).containsMatchIn(text)) return "fare not clearly identified"
-    if (!Regex("(?:pickup|pick-up|arrival|arrive|to pickup|وقت الوصول|وقت الاستلام)", RegexOption.IGNORE_CASE).containsMatchIn(text)) return "pickup time not clearly identified"
-    return "request details are unclear or do not meet your fare, currency, or pickup rules"
-  }
-
   private fun extractDestination(text: String, target: String): String? {
-    if (target == BOLT) {
-      val label = Regex("""(?:^|\|)\s*(?:destination|drop[- ]?off|الوجهة|موقع النزول)\b\s*[:：]?\s*([^|]{2,80})""", RegexOption.IGNORE_CASE)
+    if (target == BOLT || settings.optString("currency", "SAR") != "SAR") {
+      val label = Regex("""(?:^|\|)\s*(?:destination|drop[- ]?off|destino|destinazione|ziel|zielort|miejsce docelowe|punkt docelowy|місце призначення|الوجهة|موقع النزول|منزل)\b\s*[:：]?\s*([^|]{2,80})""", RegexOption.IGNORE_CASE)
       return label.find(text)?.groupValues?.get(1)?.trim()?.takeIf(String::isNotBlank)
     }
     val destinationRegex = Regex("(?:destination|drop-?off|to|الوجهة|الى|إلى)\\s*[:：]?\\s*([^,;|]{2,80})", RegexOption.IGNORE_CASE)
@@ -519,16 +526,8 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return 6371000.0 * 2 * atan2(sqrt(h), sqrt(1 - h))
   }
 
-  private fun normalizeCurrency(value: String): String {
-    val v = value.uppercase(Locale.ROOT).replace(" ", "").replace(".", "")
-    return when (v) {
-      "SR", "رس", "﷼", "ريال", "SAR" -> "SAR"
-      else -> v
-    }
-  }
-
   private fun collectText(node: AccessibilityNodeInfo): List<String> {
-    val own = sequenceOf(node.text?.toString(), node.contentDescription?.toString()).filterNotNull().filter(String::isNotBlank).toList()
+    val own = sequenceOf(node.text?.toString(), node.contentDescription?.toString()).filterNotNull().map(::normalizeOfferText).filter(String::isNotBlank).toList()
     val children = (0 until node.childCount).flatMap { index -> node.getChild(index)?.let(::collectText) ?: emptyList() }
     return own + children
   }
@@ -545,8 +544,8 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   }
 
   private fun findAcceptNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-    val labels = listOfNotNull(node.text, node.contentDescription).map { it.toString().trim().lowercase(Locale.ROOT) }
-    val explicitAccept = listOf("accept", "accept ride", "accept now", "take ride", "قبول", "قبول الطلب", "اقبل").any { it in labels }
+    val labels = listOfNotNull(node.text, node.contentDescription).map { normalizeOfferText(it.toString()).trim().lowercase(Locale.ROOT) }
+    val explicitAccept = listOf("accept", "accept ride", "accept now", "take ride", "قبول", "قبول الطلب", "قبول الرحلة", "اقبل", "aceptar", "aceitar", "accepter", "annehmen", "akzeptieren", "akceptuj", "przyjmij", "прийняти", "принять", "قبول کریں").any { it in labels }
     if (explicitAccept && node.isVisibleToUser && node.isEnabled && (node.isClickable || node.childCount == 0)) return node
     for (index in 0 until node.childCount) {
       val child = node.getChild(index) ?: continue
@@ -556,9 +555,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   }
 
   private fun findRejectNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-    val labels = listOfNotNull(node.text, node.contentDescription).map { it.toString().trim().lowercase(Locale.ROOT) }
+    val labels = listOfNotNull(node.text, node.contentDescription).map { normalizeOfferText(it.toString()).trim().lowercase(Locale.ROOT) }
     val resourceId = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
-    val explicitDecline = listOf("decline", "decline ride", "reject", "reject ride", "skip", "skip ride", "ignore", "not interested", "dismiss", "cancel request", "no thanks", "رفض", "رفض الطلب", "تخطي", "تخطي الرحلة", "تجاهل").any { it in labels }
+    val explicitDecline = listOf("decline", "decline ride", "reject", "reject ride", "skip", "skip ride", "ignore", "not interested", "dismiss", "cancel request", "no thanks", "رفض", "رفض الطلب", "تخطي", "تخطي الرحلة", "تجاهل", "rechazar", "recusar", "refuser", "ablehnen", "odrzuć", "відхилити", "отклонить", "مسترد کریں").any { it in labels }
     val declineResource = listOf("decline_ride", "reject_ride", "skip_ride", "cancel_request", "dismiss_offer").any { resourceId.substringAfterLast('/') == it }
     if ((explicitDecline || declineResource) && node.isVisibleToUser && node.isEnabled &&
         (node.isClickable || node.childCount == 0)) return node
