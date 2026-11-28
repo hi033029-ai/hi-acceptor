@@ -8,6 +8,7 @@ import android.text.TextUtils
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONObject
+import java.util.UUID
 
 class HiAcceptorModule : Module() {
   override fun definition() = ModuleDefinition {
@@ -34,8 +35,10 @@ class HiAcceptorModule : Module() {
 
     AsyncFunction("setOperationEnabled") { enabled: Boolean ->
       val prefs = appContext.reactContext!!.getSharedPreferences(HiAcceptorAccessibilityService.PREFS, Context.MODE_PRIVATE)
-      prefs.edit().putBoolean("operationEnabled", enabled).apply()
-      HiAcceptorAccessibilityService.instance?.refreshConfiguration()
+      prefs.edit()
+        .putBoolean("operationEnabled", enabled)
+        .putString("operationSession", UUID.randomUUID().toString())
+        .apply()
     }
 
     AsyncFunction("launchJeeny") {
@@ -54,7 +57,6 @@ class HiAcceptorModule : Module() {
       val written = appContext.reactContext!!.getSharedPreferences(HiAcceptorAccessibilityService.PREFS, Context.MODE_PRIVATE)
         .edit().putString("settings", json.toString()).commit()
       if (!written) throw IllegalStateException("Android did not commit HI Acceptor settings")
-      HiAcceptorAccessibilityService.instance?.refreshConfiguration()
     }
 
     AsyncFunction("getStatus") {
