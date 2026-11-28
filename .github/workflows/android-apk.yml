@@ -1,0 +1,35 @@
+name: Build Android APK
+on:
+  push:
+    branches: [fix/jeeny-offer-safety]
+    paths: ['.github/workflows/android-apk.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec expo prebuild --platform android --no-install
+      - run: ./gradlew :app:assembleRelease --no-daemon
+        working-directory: android
+      - run: cp android/app/build/outputs/apk/release/app-release.apk HI-Acceptor.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HI-Acceptor
+          path: HI-Acceptor.apk
+          if-no-files-found: error
