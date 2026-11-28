@@ -22,7 +22,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec expo prebuild --platform android --no-install
       - run: ./gradlew :app:assembleRelease --no-daemon
@@ -33,3 +32,4 @@ jobs:
           name: HI-Acceptor
           path: HI-Acceptor.apk
           if-no-files-found: error
+          retention-days: 30
