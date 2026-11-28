@@ -276,7 +276,9 @@ export default function HomeScreen() {
     </ScreenContainer>;
   }
 
-  const needsSetup = hasNativeAcceptor && (!accessibility || !connected);
+  const serviceReady = hasNativeAcceptor && accessibility && connected;
+  const serviceRunning = serviceReady && enabled;
+  const needsSetup = hasNativeAcceptor && !serviceReady;
   return <ScreenContainer containerClassName="bg-[#F1F6FC]" className="px-5 pt-4">
     <ScrollView contentContainerStyle={{ paddingBottom: 32 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
       <View style={[rowBetween, { marginBottom: 18, gap: 12 }]}>
@@ -288,11 +290,16 @@ export default function HomeScreen() {
 
       <View style={hero}>
         <Text style={{ color: "#CCDDF4", fontSize: 14, fontWeight: "600" }}>{DRIVER_APPS[settings.targetApp].label}</Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 9, marginTop: 7 }}>
-          <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: enabled ? "#76E5BC" : "#B1C2D8" }} />
-          <Text accessibilityLiveRegion="polite" style={{ color: "white", fontSize: 26, fontWeight: "800" }}>
-            {needsSetup ? text.setupNeeded : enabled ? text.running : text.stopped}
-          </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 16, marginTop: 12 }}>
+          <View importantForAccessibility="no-hide-descendants"
+            style={[statusCircle, serviceRunning && { borderColor: "#76E5BC", backgroundColor: "#183F4E" }]}>
+            <View style={[statusDot, { width: 16, height: 16, borderRadius: 8, backgroundColor: serviceRunning ? "#76E5BC" : "#A9BCD5" }]} />
+          </View>
+          <View accessibilityLiveRegion="polite" style={{ flex: 1, gap: 6 }}>
+            <StatusLine active={serviceReady} label={serviceReady ? text.connected : text.disconnected} />
+            <StatusLine active={serviceRunning} label={serviceRunning ? text.running : text.stopped} />
+            {needsSetup && <Text style={{ color: "#CCDDF4", fontSize: 12 }}>{text.setupNeeded}</Text>}
+          </View>
         </View>
         <Pressable accessibilityRole="button" accessibilityState={{ disabled: working }} disabled={working}
           onPress={() => void toggleAutomation()} style={[primaryButton, { marginTop: 17, backgroundColor: enabled ? "#A92C3A" : teal }]}>
@@ -357,6 +364,16 @@ export default function HomeScreen() {
   </ScreenContainer>;
 }
 
+function StatusLine({ active, label }: { active: boolean; label: string }) {
+  const color = active ? "#A7F2CB" : "#CCDDF4";
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <View style={[statusDot, { backgroundColor: color }]} />
+      <Text style={{ color, fontSize: 17, fontWeight: "800", flexShrink: 1 }}>{label}</Text>
+    </View>
+  );
+}
+
 function WelcomeScreen({ selected, onSelect, onContinue, onCancel }: { selected: AppLanguage; onSelect: (language: AppLanguage) => void; onContinue: () => void; onCancel?: () => void }) {
   const text = translations[selected];
   return <ScreenContainer containerClassName="bg-[#F1F6FC]" className="px-5 pt-10">
@@ -403,3 +420,5 @@ const primaryText = { color: "white", fontWeight: "900" as const, letterSpacing:
 const hero = { backgroundColor: "#132C51", borderRadius: 24, padding: 18, marginBottom: 14 } as const;
 const pill = { minHeight: 44, justifyContent: "center", paddingHorizontal: 10 } as const;
 const linkText = { color: tealDark, fontSize: 14, fontWeight: "800" } as const;
+const statusCircle = { width: 76, height: 76, borderRadius: 38, borderWidth: 3, borderColor: "#6681A6", backgroundColor: "#233E61", alignItems: "center", justifyContent: "center" } as const;
+const statusDot = { width: 7, height: 7, borderRadius: 4 } as const;

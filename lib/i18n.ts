@@ -22,6 +22,8 @@ export const translations = {
   en: {
     continue: "Continue",
     chooseLanguage: "Choose your language",
+    connected: "Connected",
+    disconnected: "Disconnected",
     running: "Running",
     stopped: "Stopped",
     start: "Start",
@@ -65,6 +67,8 @@ export const translations = {
   ar: {
     continue: "متابعة",
     chooseLanguage: "اختر لغتك",
+    connected: "متصل",
+    disconnected: "غير متصل",
     running: "يعمل",
     stopped: "متوقف",
     start: "بدء",
@@ -108,6 +112,8 @@ export const translations = {
   ur: {
     continue: "جاری رکھیں",
     chooseLanguage: "اپنی زبان منتخب کریں",
+    connected: "منسلک",
+    disconnected: "منسلک نہیں",
     running: "چل رہا ہے",
     stopped: "رکا ہوا",
     start: "شروع",
