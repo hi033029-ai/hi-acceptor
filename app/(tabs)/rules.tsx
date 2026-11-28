@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Alert, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { ScreenContainer } from "@/components/screen-container";
 import { AreaPicker } from "@/components/AreaPicker";
-import { DEFAULT_SETTINGS, MAX_EXCLUDED_AREAS, createArea, loadSettings, saveSettings, type StoredSettings } from "@/lib/hi-acceptor-store";
+import { DEFAULT_SETTINGS, DRIVER_APPS, MAX_EXCLUDED_AREAS, createArea, loadSettings, saveSettings, type StoredSettings } from "@/lib/hi-acceptor-store";
 import { saveNativeSettings } from "@/lib/hi-acceptor-native";
 import type { AreaCircle } from "@/lib/ride-rules";
 
@@ -43,7 +43,7 @@ export default function RulesScreen() {
     }
     if (settings.excludedAreas.length > MAX_EXCLUDED_AREAS) { Alert.alert("Too many excluded areas", `Choose up to ${MAX_EXCLUDED_AREAS} excluded circles.`); return; }
     await saveSettings(settings);
-    await saveNativeSettings({ ...settings, targetPackage: "me.com.easytaxista" });
+    await saveNativeSettings({ ...settings, targetPackage: DRIVER_APPS[settings.targetApp].packageName });
     setSaved(true);
     setTimeout(() => setSaved(false), 1800);
   };
@@ -64,12 +64,12 @@ export default function RulesScreen() {
         <Text style={title}>Driver app to monitor</Text>
         <Text style={label}>THIS CHOICE ONLY SELECTS WHICH DRIVER APP TO MONITOR. YOUR AREAS ARE MANAGED BELOW IN HI ACCEPTOR.</Text>
         <View style={{ flexDirection: "row", gap: 9, marginTop: 8 }}>
-          <Choice label="Jeeny Driver · Saudi Arabia · SAR" selected onPress={() => { update("targetApp", "jeeny"); update("region", "SA"); update("currency", "SAR"); }} />
+          {(["jeeny", "bolt"] as const).map((app) => <Choice key={app} label={DRIVER_APPS[app].label} selected={settings.targetApp === app} onPress={() => update("targetApp", app)} />)}
         </View>
       </View>
       <View style={card}>
         <View style={rowBetween}><Text style={title}>Excluded circles</Text><Text style={{ color: teal, fontWeight: "800" }}>{settings.excludedAreas.length}/{MAX_EXCLUDED_AREAS}</Text></View>
-        <Text style={helper}>Add up to five circles. Any Jeeny request inside an excluded circle will be skipped. Choose each circle in HI Acceptor; this does not open a map in Jeeny.</Text>
+        <Text style={helper}>Add up to five circles. Any driver request inside an excluded circle will be skipped. Choose each circle in HI Acceptor; this does not open a map in the driver app.</Text>
         {settings.excludedAreas.map((area) => <AreaRow key={area.id} area={area} onEdit={() => openAreaEditor("excluded", area)} onRemove={() => removeExcluded(area.id)} />)}
         {settings.excludedAreas.length < MAX_EXCLUDED_AREAS && <Action label="＋ Add excluded circle" onPress={() => openAreaEditor("excluded")} />}
       </View>

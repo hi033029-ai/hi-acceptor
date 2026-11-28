@@ -8,11 +8,11 @@ const withHiAcceptorAccessibility: ConfigPlugin = (config) => {
   config = withAndroidManifest(config, (mod) => {
     mod.modResults.manifest.queries ??= [];
     const queries = mod.modResults.manifest.queries;
-    const hasJeenyQuery = queries.some((query) => query.package?.some((entry) => entry.$["android:name"] === "me.com.easytaxista"));
-    if (!hasJeenyQuery) {
+    for (const packageName of ["me.com.easytaxista", "ee.mtakso.driver"]) {
+      if (queries.some((query) => query.package?.some((entry) => entry.$["android:name"] === packageName))) continue;
       const queryBlock = queries[0] ?? {};
       queryBlock.package ??= [];
-      queryBlock.package.push({ $: { "android:name": "me.com.easytaxista" } });
+      queryBlock.package.push({ $: { "android:name": packageName } });
       if (!queries.length) queries.push(queryBlock);
     }
     const app = AndroidConfig.Manifest.getMainApplicationOrThrow(mod.modResults);

@@ -21,7 +21,7 @@ export async function saveLanguage(language: AppLanguage) {
 export const translations = {
   en: {
     welcomeTitle: "Welcome to HI Acceptor",
-    welcomeBody: "Set your ride rules, choose a language, and let HI Acceptor help filter Jeeny ride requests while you work.",
+    welcomeBody: "Set your ride rules, choose a language, and let HI Acceptor help filter ride requests while you work.",
     continue: "CONTINUE",
     chooseLanguage: "Choose your preferred language",
     homeSubtitle: "Set your rules, grant permissions, and start.",

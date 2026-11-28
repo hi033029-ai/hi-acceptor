@@ -1,7 +1,12 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { AreaCircle, RideSettings } from "@/lib/ride-rules";
 
-export type TargetApp = "jeeny";
+export const DRIVER_APPS = {
+  jeeny: { label: "Jeeny Driver", packageName: "me.com.easytaxista" },
+  bolt: { label: "Bolt Driver", packageName: "ee.mtakso.driver" },
+} as const;
+
+export type TargetApp = keyof typeof DRIVER_APPS;
 export type StoredSettings = RideSettings & { targetApp: TargetApp; region: "SA" };
 export type ActivityItem = { id: string; at: string; accepted: boolean; reason: string; fare?: number; destination?: string };
 
@@ -24,7 +29,7 @@ const ENABLED_KEY = "hiaccept.enabled.v1";
 function normalizeAreas(settings: StoredSettings): StoredSettings {
   return {
     ...settings,
-    targetApp: "jeeny",
+    targetApp: settings.targetApp === "bolt" ? "bolt" : "jeeny",
     region: "SA",
     currency: "SAR",
     excludedAreas: Array.isArray(settings.excludedAreas) ? settings.excludedAreas.slice(0, MAX_EXCLUDED_AREAS) : [],

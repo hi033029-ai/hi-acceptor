@@ -41,14 +41,18 @@ class HiAcceptorModule : Module() {
         .apply()
     }
 
-    AsyncFunction("launchJeeny") {
+    AsyncFunction("launchDriverApp") {
       val context = appContext.reactContext!!
-      val launchIntent = context.packageManager.getLaunchIntentForPackage("me.com.easytaxista")
-        ?: throw IllegalStateException("Jeeny Driver package me.com.easytaxista was not visible to HI Acceptor; reinstall the latest APK and make sure Jeeny Driver is installed")
+      val prefs = context.getSharedPreferences(HiAcceptorAccessibilityService.PREFS, Context.MODE_PRIVATE)
+      val target = HiAcceptorAccessibilityService.driverPackage(prefs.getString("settings", null))
+        ?: throw IllegalStateException("Select a supported driver app in HI Acceptor")
+      val launchIntent = context.packageManager.getLaunchIntentForPackage(target)
+        ?: throw IllegalStateException("The selected driver app is not installed or visible to HI Acceptor")
       launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-      runCatching { context.startActivity(launchIntent) }
-        .getOrElse { throw IllegalStateException("Jeeny Driver was found but could not be launched", it) }
-      HiAcceptorAccessibilityService.instance?.scheduleOnlineTap()
+      context.startActivity(launchIntent)
+      if (target == HiAcceptorAccessibilityService.JEENY) {
+        HiAcceptorAccessibilityService.instance?.scheduleOnlineTap()
+      }
     }
 
     AsyncFunction("saveSettings") { settingsJson: String ->
@@ -68,7 +72,7 @@ class HiAcceptorModule : Module() {
         "connected" to HiAcceptorAccessibilityService.serviceConnected,
         "accessibilityEnabled" to enabledServices.split(":").any { it.equals(expected, true) },
         "lastEvent" to (prefs.getString("lastEvent", null) ?: "No request processed yet"),
-        "lastSeen" to (prefs.getString("lastSeen", null) ?: "Nothing seen from Jeeny yet"),
+        "lastSeen" to (prefs.getString("lastSeen", null) ?: "No driver app activity yet"),
         "outcomeStats" to (prefs.getString("outcomeStats", "{}") ?: "{}")
       )
     }

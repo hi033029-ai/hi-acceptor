@@ -6,7 +6,7 @@ type NativeAcceptor = {
   isAccessibilityEnabled(): Promise<boolean>;
   openAccessibilitySettings(): Promise<void>;
   openAppSettings(): Promise<void>;
-  launchJeeny(): Promise<void>;
+  launchDriverApp(): Promise<void>;
   setOperationEnabled(enabled: boolean): Promise<void>;
   saveSettings(settingsJson: string): Promise<void>;
   getStatus(): Promise<{ enabled: boolean; connected: boolean; accessibilityEnabled: boolean; lastEvent?: string; lastSeen?: string; outcomeStats?: string }>;
@@ -38,8 +38,8 @@ export async function setOperationEnabled(enabled: boolean) {
   if (hasNativeAcceptor) await native!.setOperationEnabled(enabled);
 }
 
-export async function launchJeeny() {
-  if (hasNativeAcceptor) await native!.launchJeeny();
+export async function launchDriverApp() {
+  if (hasNativeAcceptor) await native!.launchDriverApp();
 }
 
 export async function saveNativeSettings(settings: RideSettings & { targetPackage: string }) {
@@ -49,5 +49,5 @@ export async function saveNativeSettings(settings: RideSettings & { targetPackag
 export async function getNativeStatus() {
   return hasNativeAcceptor
     ? native!.getStatus()
-    : { enabled: false, connected: false, accessibilityEnabled: false, lastEvent: "Simulator only — Android Accessibility is unavailable in this preview.", lastSeen: "Nothing seen from Jeeny yet", outcomeStats: "{}" };
+    : { enabled: false, connected: false, accessibilityEnabled: false, lastEvent: "Simulator only — Android Accessibility is unavailable in this preview.", lastSeen: "No driver app activity yet", outcomeStats: "{}" };
 }

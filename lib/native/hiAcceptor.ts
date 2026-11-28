@@ -2,7 +2,7 @@ import {
   getNativeStatus,
   hasNativeAcceptor,
   isAccessibilityEnabled,
-  launchJeeny,
+  launchDriverApp,
   openAccessibilitySettings,
   openAppSettings,
   saveNativeSettings,
@@ -25,7 +25,7 @@ export type NativeStatus = {
   outcomeStats?: string;
 };
 
-export { hasNativeAcceptor, isAccessibilityEnabled, openAccessibilitySettings, openAppSettings, launchJeeny, setOperationEnabled, saveNativeSettings, getNativeStatus };
+export { hasNativeAcceptor, isAccessibilityEnabled, openAccessibilitySettings, openAppSettings, launchDriverApp, setOperationEnabled, saveNativeSettings, getNativeStatus };
 
 export async function getLiveServiceState(): Promise<ServiceState> {
   if (!hasNativeAcceptor) return "DISABLED";

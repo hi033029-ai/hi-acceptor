@@ -5,8 +5,8 @@ import * as Notifications from "expo-notifications";
 import { ScreenContainer } from "@/components/screen-container";
 import { AreaPicker } from "@/components/AreaPicker";
 import { ServiceStatusBanner } from "@/components/ServiceStatusBanner";
-import { getNativeStatus, hasNativeAcceptor, isAccessibilityEnabled, launchJeeny, openAccessibilitySettings, openAppSettings, saveNativeSettings, setOperationEnabled } from "@/lib/hi-acceptor-native";
-import { DEFAULT_SETTINGS, MAX_EXCLUDED_AREAS, createArea, loadOperationEnabled, loadSettings, saveOperationEnabled, saveSettings, type StoredSettings } from "@/lib/hi-acceptor-store";
+import { getNativeStatus, hasNativeAcceptor, isAccessibilityEnabled, launchDriverApp, openAccessibilitySettings, openAppSettings, saveNativeSettings, setOperationEnabled } from "@/lib/hi-acceptor-native";
+import { DEFAULT_SETTINGS, DRIVER_APPS, MAX_EXCLUDED_AREAS, createArea, loadOperationEnabled, loadSettings, saveOperationEnabled, saveSettings, type StoredSettings } from "@/lib/hi-acceptor-store";
 import type { AreaCircle } from "@/lib/ride-rules";
 import { languageNames, loadLanguage, saveLanguage, translations, type AppLanguage } from "@/lib/i18n";
 
@@ -16,7 +16,6 @@ const teal = "#20B7A5";
 const tealDark = "#087D70";
 const border = "#DDE6E4";
 const red = "#B34842";
-const supported = { jeeny: "me.com.easytaxista" } as const;
 
 async function collectAreaNames(latitude: number, longitude: number, radiusMeters: number) {
   const offsets = [[0, 0], [0.45, 0], [-0.45, 0], [0, 0.45], [0, -0.45]];
@@ -72,7 +71,7 @@ export default function HomeScreen() {
   const queuePersist = (next: StoredSettings) => {
     const task = saveQueueRef.current.catch(() => undefined).then(async () => {
       await saveSettings(next);
-      await saveNativeSettings({ ...next, targetPackage: supported[next.targetApp] });
+      await saveNativeSettings({ ...next, targetPackage: DRIVER_APPS[next.targetApp].packageName });
     });
     saveQueueRef.current = task;
     return task;
@@ -91,7 +90,7 @@ export default function HomeScreen() {
       if (hasNativeAcceptor) {
         const sync = saveQueueRef.current.catch(() => undefined).then(async () => {
           if (settingsRevision.current === revision) {
-            await saveNativeSettings({ ...stored, targetPackage: supported[stored.targetApp] });
+            await saveNativeSettings({ ...stored, targetPackage: DRIVER_APPS[stored.targetApp].packageName });
           }
         });
         saveQueueRef.current = sync;
@@ -215,14 +214,14 @@ export default function HomeScreen() {
       if (Platform.OS === "android") await Notifications.requestPermissionsAsync().catch(() => undefined);
       await saveOperationEnabled(true);
       await setOperationEnabled(true);
-      await launchJeeny();
+      await launchDriverApp();
       setEnabled(true);
     } catch (error) {
       await saveOperationEnabled(false).catch(() => undefined);
       await setOperationEnabled(false).catch(() => undefined);
       setEnabled(false);
       const detail = error instanceof Error ? error.message : String(error);
-      Alert.alert("Could not start automation", `${detail || "The native Jeeny launch failed."}\n\nConfirm Jeeny Driver is installed, then try Start again.`);
+      Alert.alert("Could not start automation", `${detail || "The driver app launch failed."}\n\nConfirm the selected driver app is installed, then try Start again.`);
     }
   };
 
@@ -304,13 +303,13 @@ export default function HomeScreen() {
         <PermissionRow label={text.accessibility} granted={permissions.accessibility} action={() => void openAccessibility()} actionLabel={text.openSettings} />
         <PermissionRow label={text.locationForeground} granted={permissions.foreground} action={() => void requestLocation()} actionLabel={text.allow} />
         {hasNativeAcceptor && <Pressable onPress={() => void openAppSettings()} style={secondaryButton}><Text style={{ color: tealDark, fontWeight: "900" }}>OPEN HI ACCEPTOR APP SETTINGS</Text></Pressable>}
-        <Text style={finePrint}>Accessibility reads Jeeny Driver while you use other apps. Foreground location is used only to center the exclusion map. You can revoke permissions in Android Settings.</Text>
+        <Text style={finePrint}>Accessibility reads the selected driver app while you use other apps. Foreground location is used only to center the exclusion map. You can revoke permissions in Android Settings.</Text>
       </View>
 
       <OutcomeCard stats={outcomeStats} />
 
       <View style={card}><Text style={title}>{text.rideCriteria}</Text><Text style={helper}>{text.criteriaHelp} Otherwise it is skipped or declined when the driver app exposes a clear decline control.</Text>
-        <Text style={label}>{text.driverApp}</Text><View style={{ flexDirection: "row" }}><Choice label="Jeeny Driver" selected onPress={() => update("targetApp", "jeeny")} /></View>
+        <Text style={label}>{text.driverApp}</Text><View style={{ flexDirection: "row" }}>{(["jeeny", "bolt"] as const).map((app) => <Choice key={app} label={DRIVER_APPS[app].label} selected={settings.targetApp === app} onPress={() => update("targetApp", app)} />)}</View>
         <Text style={label}>{text.regionCurrency}</Text><View style={{ flexDirection: "row" }}><Choice label="Saudi Arabia · SAR" selected onPress={() => { update("region", "SA"); update("currency", "SAR"); }} /></View>
         <Field label={`${text.minFare} (${settings.currency})`} value={settings.minFare ? String(settings.minFare) : ""} placeholder="0" onChange={(value) => update("minFare", Number(value) || 0)} />
         <Field label={`${text.maxFare} (${settings.currency})`} value={settings.maxFare ? String(settings.maxFare) : ""} placeholder="0" onChange={(value) => update("maxFare", Number(value) || 0)} />

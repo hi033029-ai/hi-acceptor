@@ -28,7 +28,12 @@ import kotlin.math.sqrt
 class HiAcceptorAccessibilityService : AccessibilityService() {
   companion object {
     const val PREFS = "hiaccept.local"
-    private const val JEENY = "me.com.easytaxista"
+    internal const val JEENY = "me.com.easytaxista"
+    private const val BOLT = "ee.mtakso.driver"
+
+    internal fun driverPackage(json: String?): String? = runCatching {
+      JSONObject(json ?: "{}").optString("targetPackage", JEENY).takeIf { it == JEENY || it == BOLT }
+    }.getOrNull()
     @Volatile var instance: HiAcceptorAccessibilityService? = null
     @Volatile var serviceConnected = false
   }
@@ -39,9 +44,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     "arrived at pickup", "pickup passenger", "start trip", "end trip", "complete trip",
     "وصل إلى موقع الاستلام", "وصل لموقع الاستلام", "استلام الراكب", "بدء الرحلة", "إنهاء الرحلة", "إكمال الرحلة"
   )
-  private enum class JeenyScreen { OFFER, ACTIVE_TRIP, OFFLINE_HOME, ONLINE_HOME, UNKNOWN }
+  private enum class DriverScreen { OFFER, ACTIVE_TRIP, OFFLINE_HOME, ONLINE_HOME, UNKNOWN }
 
-  private data class Offer(val windowId: Int, val text: String, val settingsJson: String?, val operationSession: String?)
+  private data class Offer(val windowId: Int, val driverPackage: String, val text: String, val settingsJson: String?, val operationSession: String?)
   private data class PendingAcceptance(val offer: Offer, val expiresAt: Long, val preferredArea: String?)
 
   private var activeOffer: Offer? = null
@@ -105,49 +110,57 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
     if (event == null) return
     val windowChanged = event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-    if (!windowChanged && event.packageName?.toString() != JEENY) return
+    val sender = event.packageName?.toString()
+    if (!windowChanged && sender != JEENY && sender != BOLT) return
     val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
     if (!prefs.getBoolean("operationEnabled", false)) {
       activeOffer = null
       pendingAcceptance = null
       return
     }
+    val settingsJson = prefs.getString("settings", null)
+    val target = driverPackage(settingsJson) ?: return
+    if (!windowChanged && sender != target) return
     val foreground = rootInActiveWindow
     if (windowChanged) {
       val previous = activeOffer
-      if (previous != null && visibleJeenyRoot(previous.windowId, foreground) == null) activeOffer = null
+      if (previous != null && visibleDriverRoot(previous.windowId, target, foreground) == null) activeOffer = null
     }
-    val primaryRoot = visibleJeenyRoot(event.windowId, foreground) ?: return
+    val primaryRoot = visibleDriverRoot(event.windowId, target, foreground) ?: return
     val isForeground = foreground?.windowId == primaryRoot.windowId
     eventCount++
 
     val allText = collectText(primaryRoot).joinToString(" | ").take(5000)
     val screen = classifyScreen(allText, listOf(primaryRoot))
-    if (screen != JeenyScreen.OFFER && activeOffer?.windowId == primaryRoot.windowId) activeOffer = null
-    if (pendingAcceptance?.offer?.windowId == primaryRoot.windowId) confirmAcceptance(prefs, primaryRoot, screen)
-    if (screen == JeenyScreen.ACTIVE_TRIP) {
+    if (screen != DriverScreen.OFFER && activeOffer?.windowId == primaryRoot.windowId) activeOffer = null
+    if (pendingAcceptance?.offer?.let { it.windowId == primaryRoot.windowId && it.driverPackage == target } == true) confirmAcceptance(prefs, primaryRoot, screen)
+    if (screen == DriverScreen.ACTIVE_TRIP) {
       lastActiveTripAt = SystemClock.elapsedRealtime()
       recordSeen(prefs, "[state=ACTIVE_TRIP] Ignored active trip")
       return
     }
-    if (screen == JeenyScreen.OFFLINE_HOME) {
-      if (isForeground && ensureOnline(primaryRoot)) return
+    if (screen == DriverScreen.OFFLINE_HOME) {
+      if (target == JEENY && isForeground && ensureOnline(primaryRoot)) return
       recordSeen(prefs, "[state=OFFLINE_HOME] No offer")
       return
     }
-    if (screen != JeenyScreen.OFFER) {
+    if (screen != DriverScreen.OFFER) {
       recordSeen(prefs, "[state=${screen.name}] Ignored non-offer screen")
       return
     }
-    val snapshot = Offer(primaryRoot.windowId, allText, prefs.getString("settings", null), prefs.getString("operationSession", null))
+    val snapshot = Offer(primaryRoot.windowId, target, allText, settingsJson, prefs.getString("operationSession", null))
     val offer = activeOffer?.takeIf { it == snapshot } ?: snapshot.also { activeOffer = it }
     if (offer === handledOffer || offer === pendingLookup) return
     settings = readSettings(offer.settingsJson)
-    val candidate = parseDetails(allText)
+    val candidate = parseDetails(allText, target)
+    if (target == BOLT && candidate == null) {
+      prefs.edit().putString("lastEvent", "Skipped: Bolt fare or pickup time was unclear").apply()
+      return
+    }
     val parsed = candidate?.takeIf(::matchesRules)
     val excluded = readCircles("excludedAreas")
     val preferred = readCircle(settings.optJSONObject("preferredArea"))
-    val destinationQuery = parsed?.destination ?: extractDestination(allText)
+    val destinationQuery = parsed?.destination ?: extractDestination(allText, target)
     if (candidate != null && parsed == null) {
       declineOffer(offer, "Ride does not meet your saved fare, pickup-time, currency, or destination rules")
       return
@@ -180,11 +193,11 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       val locations = runCatching {
         @Suppress("DEPRECATION")
         Geocoder(this, Locale.getDefault()).getFromLocationName(destinationQuery, 5).orEmpty().map { it.latitude to it.longitude }
-      }.getOrDefault(emptyList())
+      }.getOrDefault(emptyList()).distinct()
       mainHandler.post {
         if (pendingLookup !== offer) return@post
         pendingLookup = null
-        if (locations.isEmpty()) {
+        if (locations.isEmpty() || (offer.driverPackage == BOLT && locations.size != 1)) {
           if (excluded.isNotEmpty()) {
             if (currentOfferRoot(offer, prefs) == null) return@post
             handledOffer = offer
@@ -198,14 +211,14 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     }
   }
 
-  private fun visibleJeenyRoot(windowId: Int, foreground: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+  private fun visibleDriverRoot(windowId: Int, target: String, foreground: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
     if (foreground != null && foreground.windowId == windowId) {
-      return foreground.takeIf { it.packageName?.toString() == JEENY }
+      return foreground.takeIf { it.packageName?.toString() == target }
     }
     val visibleWindows = windows.orEmpty()
     val foregroundLayer = visibleWindows.firstOrNull { it.id == foreground?.windowId }?.layer ?: return null
     val overlay = visibleWindows.firstOrNull { it.id == windowId && it.layer > foregroundLayer } ?: return null
-    return overlay.root?.takeIf { it.windowId == windowId && it.packageName?.toString() == JEENY }
+    return overlay.root?.takeIf { it.windowId == windowId && it.packageName?.toString() == target }
   }
 
   private fun currentOfferRoot(offer: Offer, prefs: SharedPreferences): AccessibilityNodeInfo? {
@@ -214,18 +227,18 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
         prefs.getString("settings", null) != offer.settingsJson ||
         prefs.getString("operationSession", null) != offer.operationSession ||
         SystemClock.elapsedRealtime() - lastActiveTripAt < 5000L) return null
-    val root = visibleJeenyRoot(offer.windowId, rootInActiveWindow) ?: return null
+    val root = visibleDriverRoot(offer.windowId, offer.driverPackage, rootInActiveWindow) ?: return null
     val text = collectText(root).joinToString(" | ").take(5000)
-    return root.takeIf { text == offer.text && classifyScreen(text, listOf(root)) == JeenyScreen.OFFER }
+    return root.takeIf { text == offer.text && classifyScreen(text, listOf(root)) == DriverScreen.OFFER }
   }
 
   private fun declineOffer(offer: Offer, reason: String) {
     val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
     val root = currentOfferRoot(offer, prefs) ?: return
     handledOffer = offer
-    if (performNodeClick(findRejectNode(root), root.windowId)) {
+    if (performNodeClick(findRejectNode(root), root.windowId, offer.driverPackage)) {
       prefs.edit().putString("lastEvent", "Decline requested (unconfirmed): $reason").apply()
-      if (rootInActiveWindow?.windowId == offer.windowId) scheduleMapRecenter(offer.operationSession)
+      if (offer.driverPackage == JEENY && rootInActiveWindow?.windowId == offer.windowId) scheduleMapRecenter(offer.operationSession)
     } else {
       prefs.edit().putString("lastEvent", "Skipped: $reason; decline control unavailable").apply()
     }
@@ -234,8 +247,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private fun ensureOnline(root: AccessibilityNodeInfo): Boolean {
     val now = SystemClock.elapsedRealtime()
     if (now - lastOnlineAttemptAt < 5000) return false
-    if (root.packageName?.toString() != JEENY ||
-        classifyScreen(collectText(root).joinToString(" | "), listOf(root)) != JeenyScreen.OFFLINE_HOME) return false
+    if (driverPackage(getSharedPreferences(PREFS, MODE_PRIVATE).getString("settings", null)) != JEENY ||
+        root.packageName?.toString() != JEENY ||
+        classifyScreen(collectText(root).joinToString(" | "), listOf(root)) != DriverScreen.OFFLINE_HOME) return false
     val clicked = performNodeClick(findGoOnlineNode(root), root.windowId)
     if (clicked) {
       lastOnlineAttemptAt = now
@@ -251,8 +265,8 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     val currentText = offer.text
     val excluded = readCircles("excludedAreas")
     val preferred = readCircle(settings.optJSONObject("preferredArea"))
-    val destinationText = extractDestination(currentText).orEmpty()
-    val keywordPoints = smartDestinationPoints(destinationText, excluded)
+    val destinationText = extractDestination(currentText, offer.driverPackage).orEmpty()
+    val keywordPoints = if (offer.driverPackage == JEENY) smartDestinationPoints(destinationText, excluded) else emptyList()
     val excludedMatch = excluded.firstOrNull { area ->
       points.any { insideCircle(it.first, it.second, area) } || keywordPoints.any { insideCircle(it.first, it.second, area) }
     }
@@ -266,7 +280,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       return
     }
 
-    if (parseDetails(currentText)?.let(::matchesRules) == null) {
+    if (parseDetails(currentText, offer.driverPackage)?.let(::matchesRules) == null) {
       prefs.edit().putString("lastEvent", "Skipped: request does not meet your fare, currency, or pickup rules").apply()
       return
     }
@@ -274,7 +288,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     val point = points.firstOrNull()
     val isPreferred = point != null && preferred != null && insideCircle(point.first, point.second, preferred)
     handledOffer = offer
-    if (performNodeClick(findAcceptNode(root), root.windowId)) {
+    if (performNodeClick(findAcceptNode(root), root.windowId, offer.driverPackage)) {
       pendingAcceptance = PendingAcceptance(offer, SystemClock.elapsedRealtime() + 5000L, preferred?.label?.takeIf { isPreferred })
       prefs.edit().putString("lastEvent", "Accept requested (unconfirmed)").apply()
     } else {
@@ -282,17 +296,17 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     }
   }
 
-  private fun confirmAcceptance(prefs: SharedPreferences, root: AccessibilityNodeInfo, screen: JeenyScreen) {
+  private fun confirmAcceptance(prefs: SharedPreferences, root: AccessibilityNodeInfo, screen: DriverScreen) {
     val pending = pendingAcceptance ?: return
     val offer = pending.offer
     if (root.windowId != offer.windowId ||
         prefs.getString("operationSession", null) != offer.operationSession ||
         SystemClock.elapsedRealtime() > pending.expiresAt ||
-        (screen == JeenyScreen.OFFER && collectText(root).joinToString(" | ").take(5000) != offer.text)) {
+        (screen == DriverScreen.OFFER && collectText(root).joinToString(" | ").take(5000) != offer.text)) {
       pendingAcceptance = null
       return
     }
-    if (screen != JeenyScreen.ACTIVE_TRIP) return
+    if (screen != DriverScreen.ACTIVE_TRIP) return
     if (!collectText(root).any { text -> confirmedTripLabels.any { it.equals(text.trim(), ignoreCase = true) } }) return
     pendingAcceptance = null
     val message = pending.preferredArea?.let { "Accepted a matching request inside preferred area '$it'" }
@@ -309,12 +323,13 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     listOf(350L, 900L, 1800L).forEach { delay -> mainHandler.postDelayed({
       if (recentered || !serviceConnected ||
           !prefs.getBoolean("operationEnabled", false) ||
-          prefs.getString("operationSession", null) != operationSession) return@postDelayed
+          prefs.getString("operationSession", null) != operationSession ||
+          driverPackage(prefs.getString("settings", null)) != JEENY) return@postDelayed
       if (SystemClock.elapsedRealtime() - lastActiveTripAt < 5000L) return@postDelayed
       val root = rootInActiveWindow?.takeIf { it.packageName?.toString() == JEENY } ?: return@postDelayed
       val text = collectText(root).joinToString(" | ").take(5000)
       val state = classifyScreen(text, listOf(root))
-      if (state != JeenyScreen.ONLINE_HOME) return@postDelayed
+      if (state != DriverScreen.ONLINE_HOME) return@postDelayed
       if (performNodeClick(findMapRecenterNode(root), root.windowId)) recentered = true
     }, delay) }
   }
@@ -332,10 +347,10 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return null
   }
 
-  private fun performNodeClick(node: AccessibilityNodeInfo?, windowId: Int): Boolean {
+  private fun performNodeClick(node: AccessibilityNodeInfo?, windowId: Int, target: String = JEENY): Boolean {
     var current = node
     while (current != null) {
-      if (current.packageName?.toString() != JEENY || current.windowId != windowId) return false
+      if (current.packageName?.toString() != target || current.windowId != windowId) return false
       if (current.isClickable) {
         return current.isVisibleToUser && current.isEnabled && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
       }
@@ -344,10 +359,10 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return false
   }
 
-  private fun parseDetails(text: String): Parsed? {
+  private fun parseDetails(text: String, target: String): Parsed? {
+    if (target == BOLT) return parseBoltOffer(text)
     val fareRegex = Regex("(?:fare|price|earnings|you['’]?ll\\s+earn|السعر|قيمة الرحلة)[^0-9﷼]{0,36}(?:﷼|SAR|SR|ر\\.س)?\\s*(\\d+(?:[.,]\\d{1,2})?)\\s*(﷼|SAR|SR|ر\\.س)?", RegexOption.IGNORE_CASE)
     val pickupRegex = Regex("(?:(?:pickup|pick-up|arrival|arrive|to pickup|وقت الوصول|وقت الاستلام)\\D{0,20}(\\d+(?:[.,]\\d{1,2})?)\\s*(?:min|mins|minute|minutes|دقيقة|دقائق)|(?:^|[|])\\s*(\\d+(?:[.,]\\d{1,2})?)\\s*(?:min|mins|minute|minutes)\\s*(?:away)?)", RegexOption.IGNORE_CASE)
-    val destinationRegex = Regex("(?:destination|drop-?off|to|الوجهة|الى|إلى)\\s*[:：]?\\s*([^,;|]{2,80})", RegexOption.IGNORE_CASE)
     var amountText: String? = null
     var currencyToken = ""
     val keyed = fareRegex.find(text)
@@ -371,30 +386,45 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       ?: Regex("(\\d+(?:[.,]\\d{1,2})?)\\s*(?:min|mins|minute|minutes|دقيقة|دقائق)", RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)
       ?: return null
     val eta = etaText.replace(',', '.').toDoubleOrNull() ?: return null
-    val destination = destinationRegex.find(text)?.groupValues?.get(1)?.trim().orEmpty()
+    val destination = extractDestination(text, target).orEmpty()
     return Parsed(amount, normalizeCurrency(currencyToken), eta, destination)
   }
 
-  private fun classifyScreen(allText: String, roots: List<AccessibilityNodeInfo>): JeenyScreen {
+  private fun parseBoltOffer(text: String): Parsed? {
+    val amounts = moneyCaptureRegex.findAll(text).mapNotNull { match ->
+      match.groupValues[2].ifBlank { match.groupValues[3] }.replace(',', '.').toDoubleOrNull()
+    }.distinct().toList()
+    val fare = amounts.singleOrNull() ?: return null
+    val pickupLabel = """(?:pick[- ]?up(?: time)?|وقت الاستلام|وقت الوصول)"""
+    val duration = """(\d+(?:[.,]\d{1,2})?)\s*(?:minutes?|mins?|دقيقة|دقائق)"""
+    val pickupBefore = Regex("""(?:^|\|)\s*$pickupLabel\s*[:：]?\s*$duration\s*(?=\||$)""", RegexOption.IGNORE_CASE)
+    val pickupAfter = Regex("""(?:^|\|)\s*$duration\s+to\s+pick[- ]?up\s*(?=\||$)""", RegexOption.IGNORE_CASE)
+    val pickup = (pickupBefore.findAll(text) + pickupAfter.findAll(text))
+      .mapNotNull { it.groupValues[1].replace(',', '.').toDoubleOrNull() }
+      .distinct().singleOrNull() ?: return null
+    return Parsed(fare, "SAR", pickup, extractDestination(text, BOLT).orEmpty())
+  }
+
+  private fun classifyScreen(allText: String, roots: List<AccessibilityNodeInfo>): DriverScreen {
     val normalized = allText.lowercase(Locale.ROOT)
     val activeMarkers = listOf(
       "arrived at pickup", "pickup passenger", "picking", "start trip", "end trip", "complete trip", "navigate",
       "وصل إلى موقع الاستلام", "وصل لموقع الاستلام", "استلام الراكب", "جاري الاستلام", "بدء الرحلة", "إنهاء الرحلة", "إكمال الرحلة", "ملاحة"
     )
-    if (activeMarkers.any(normalized::contains)) return JeenyScreen.ACTIVE_TRIP
+    if (activeMarkers.any(normalized::contains)) return DriverScreen.ACTIVE_TRIP
 
     val offlineLabel = normalized.contains("you're offline") || normalized.contains("you’re offline") || normalized.contains("غير متصل")
     val onlineAction = normalized.contains("go online") || normalized.contains("تشغيل")
     val offline = offlineLabel && onlineAction
-    if (offline) return JeenyScreen.OFFLINE_HOME
+    if (offline) return DriverScreen.OFFLINE_HOME
 
     val hasMoney = moneyRegex.containsMatchIn(allText)
     val hasMinutes = etaRegex.containsMatchIn(allText)
     val hasAccept = roots.any { findAcceptNode(it) != null }
-    if (hasMoney && hasMinutes && hasAccept) return JeenyScreen.OFFER
+    if (hasMoney && hasMinutes && hasAccept) return DriverScreen.OFFER
 
     val looksOnline = listOf("online", "ready", "start accepting", "متصل", "جاهز").any(normalized::contains)
-    return if (looksOnline) JeenyScreen.ONLINE_HOME else JeenyScreen.UNKNOWN
+    return if (looksOnline) DriverScreen.ONLINE_HOME else DriverScreen.UNKNOWN
   }
 
   private fun matchesRules(parsed: Parsed): Boolean {
@@ -414,7 +444,11 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return "request details are unclear or do not meet your fare, currency, or pickup rules"
   }
 
-  private fun extractDestination(text: String): String? {
+  private fun extractDestination(text: String, target: String): String? {
+    if (target == BOLT) {
+      val label = Regex("""(?:^|\|)\s*(?:destination|drop[- ]?off|الوجهة|موقع النزول)\b\s*[:：]?\s*([^|]{2,80})""", RegexOption.IGNORE_CASE)
+      return label.find(text)?.groupValues?.get(1)?.trim()?.takeIf(String::isNotBlank)
+    }
     val destinationRegex = Regex("(?:destination|drop-?off|to|الوجهة|الى|إلى)\\s*[:：]?\\s*([^,;|]{2,80})", RegexOption.IGNORE_CASE)
     return destinationRegex.find(text)?.groupValues?.get(1)?.trim()?.takeIf(String::isNotBlank)
   }
