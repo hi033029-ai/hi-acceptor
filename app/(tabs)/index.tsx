@@ -57,6 +57,10 @@ export default function HomeScreen() {
   const [editingArea, setEditingArea] = useState<EditingArea | null>(null);
   const [language, setLanguage] = useState<AppLanguage | null>(null);
   const [languageDraft, setLanguageDraft] = useState<AppLanguage>("en");
+  const settingsRef = useRef<StoredSettings>(DEFAULT_SETTINGS);
+  const settingsRevision = useRef(0);
+  const savingAreaRef = useRef(false);
+  const [savingArea, setSavingArea] = useState(false);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const text = translations[language ?? "en"];
   const liveServiceState = !hasNativeAcceptor || !permissions.accessibility
@@ -75,18 +79,30 @@ export default function HomeScreen() {
   };
 
   const refresh = useCallback(async () => {
+    const revision = settingsRevision.current;
     await saveQueueRef.current.catch(() => undefined);
     const [stored, storedEnabled, accessibility, nativeStatus, foreground] = await Promise.all([
       loadSettings(), loadOperationEnabled(), isAccessibilityEnabled(), getNativeStatus(),
       Location.getForegroundPermissionsAsync().catch(() => ({ status: "denied" as const })),
     ]);
-    setSettings(stored);
+    if (settingsRevision.current === revision) {
+      settingsRef.current = stored;
+      setSettings(stored);
+      if (hasNativeAcceptor) {
+        const sync = saveQueueRef.current.catch(() => undefined).then(async () => {
+          if (settingsRevision.current === revision) {
+            await saveNativeSettings({ ...stored, targetPackage: supported[stored.targetApp] });
+          }
+        });
+        saveQueueRef.current = sync;
+        void sync.catch(() => undefined);
+      }
+    }
     setPermissions({ accessibility, foreground: foreground.status === "granted" });
     setConnected(hasNativeAcceptor && nativeStatus.connected);
     setEnabled(hasNativeAcceptor && accessibility && nativeStatus.connected && storedEnabled && nativeStatus.enabled);
     setServiceStatus(`${nativeStatus.connected ? "Accessibility Connected" : "Accessibility Disconnected"}\n${nativeStatus.lastEvent ?? "No request processed yet"}`);
     setOutcomeStats(parseOutcomeStats(nativeStatus.outcomeStats));
-    if (hasNativeAcceptor) await saveNativeSettings({ ...stored, targetPackage: supported[stored.targetApp] });
   }, []);
 
   useEffect(() => {
@@ -123,18 +139,23 @@ export default function HomeScreen() {
   useEffect(() => {
     if (!editingArea || Platform.OS !== "android") return;
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
-      setEditingArea(null);
+      if (!savingAreaRef.current) setEditingArea(null);
       return true;
     });
     return () => subscription.remove();
   }, [editingArea]);
 
   const validRules = useMemo(() => settings.minFare >= 0 && settings.maxFare > settings.minFare && settings.maxPickupMinutes > 0, [settings]);
-  const update = <K extends keyof StoredSettings>(key: K, value: StoredSettings[K]) => setSettings((current) => {
-    const next = { ...current, [key]: value };
-    void queuePersist(next).catch(() => undefined);
-    return next;
-  });
+  const persistSettings = (next: StoredSettings) => {
+    settingsRevision.current += 1;
+    settingsRef.current = next;
+    setSettings(next);
+    return queuePersist(next);
+  };
+
+  const update = <K extends keyof StoredSettings>(key: K, value: StoredSettings[K]) => {
+    void persistSettings({ ...settingsRef.current, [key]: value }).catch(() => undefined);
+  };
 
   const requestLocation = async () => {
     const foreground = await Location.requestForegroundPermissionsAsync();
@@ -161,7 +182,7 @@ export default function HomeScreen() {
       return false;
     }
     try {
-      await queuePersist(settings);
+      await queuePersist(settingsRef.current);
       setSaved(true);
       setTimeout(() => setSaved(false), 1800);
       return true;
@@ -169,11 +190,6 @@ export default function HomeScreen() {
       Alert.alert("Rules saved locally, Android sync failed", "Your rules are stored on this device, but the native Accessibility service did not receive them. Install the latest APK and try Save Rules again.");
       return false;
     }
-  };
-
-  const persistSettings = async (next: StoredSettings) => {
-    setSettings(next);
-    await queuePersist(next);
   };
 
   const toggleAutomation = async () => {
@@ -211,7 +227,7 @@ export default function HomeScreen() {
   };
 
   const beginAddArea = () => {
-    if (settings.excludedAreas.length >= MAX_EXCLUDED_AREAS) {
+    if (settingsRef.current.excludedAreas.length >= MAX_EXCLUDED_AREAS) {
       Alert.alert("Maximum reached", `You can exclude up to ${MAX_EXCLUDED_AREAS} map areas.`);
       return;
     }
@@ -220,21 +236,43 @@ export default function HomeScreen() {
   };
 
   const saveArea = async () => {
-    if (!editingArea) return;
+    if (!editingArea || savingAreaRef.current) return;
     const { latitude, longitude, radiusMeters } = editingArea.draft;
     if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180 || radiusMeters < 250 || radiusMeters > 10000) {
       Alert.alert("Invalid map area", "Choose a point on the map and keep the radius between 250 m and 10 km.");
       return;
     }
-    const created = createArea(latitude, longitude, radiusMeters, editingArea.label || `Excluded area ${settings.excludedAreas.length + 1}`);
-    created.names = await collectAreaNames(latitude, longitude, radiusMeters);
-    const nextSettings = { ...settings, excludedAreas: [...settings.excludedAreas, created].slice(0, MAX_EXCLUDED_AREAS) };
-    await persistSettings(nextSettings);
-    setEditingArea(null);
+
+    savingAreaRef.current = true;
+    setSavingArea(true);
+    try {
+      // Names are optional. Save the circle even if the location provider stalls.
+      let lookupTimeout: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<string[]>((resolve) => {
+        lookupTimeout = setTimeout(() => resolve([]), 2000);
+      });
+      const names = await Promise.race([collectAreaNames(latitude, longitude, radiusMeters), timeout])
+        .finally(() => clearTimeout(lookupTimeout));
+      const current = settingsRef.current;
+      if (current.excludedAreas.length >= MAX_EXCLUDED_AREAS) {
+        Alert.alert("Maximum reached", `You can exclude up to ${MAX_EXCLUDED_AREAS} map areas.`);
+        return;
+      }
+      const created = createArea(latitude, longitude, radiusMeters, editingArea.label || `Excluded area ${current.excludedAreas.length + 1}`);
+      const saved = persistSettings({ ...current, excludedAreas: [...current.excludedAreas, { ...created, names }] });
+      setEditingArea(null);
+      await saved;
+    } catch {
+      Alert.alert("Could not finish saving the area", "Tap Save Rules to retry saving and syncing your excluded areas.");
+    } finally {
+      savingAreaRef.current = false;
+      setSavingArea(false);
+    }
   };
 
   const removeArea = async (id: string) => {
-    await persistSettings({ ...settings, excludedAreas: settings.excludedAreas.filter((area) => area.id !== id) });
+    const current = settingsRef.current;
+    await persistSettings({ ...current, excludedAreas: current.excludedAreas.filter((area) => area.id !== id) });
   };
 
   if (!language) return <WelcomeScreen selected={languageDraft} onSelect={setLanguageDraft} onContinue={() => void continueWithLanguage()} />;
@@ -243,11 +281,11 @@ export default function HomeScreen() {
     const preview: AreaCircle = { id: "new-area", label: editingArea.label, ...editingArea.draft };
     return <ScreenContainer containerClassName="bg-[#F3F6F5]" className="px-4 pt-3">
       <ScrollView contentContainerStyle={{ paddingBottom: 30 }}>
-        <View style={rowBetween}><View><Text style={brand}>{text.excludeTitle}</Text><Text style={subtitle}>{text.excludeSubtitle}</Text></View><Pressable onPress={() => setEditingArea(null)}><Text style={{ color: red, fontWeight: "800" }}>{text.cancel}</Text></Pressable></View>
+        <View style={rowBetween}><View><Text style={brand}>{text.excludeTitle}</Text><Text style={subtitle}>{text.excludeSubtitle}</Text></View><Pressable disabled={savingArea} onPress={() => setEditingArea(null)}><Text style={{ color: red, fontWeight: "800" }}>{text.cancel}</Text></Pressable></View>
         <View style={{ marginTop: 18 }}><AreaPicker key="new-exclusion" area={preview} region={settings.region} onChange={(point) => setEditingArea((current) => current ? { ...current, draft: point } : current)} /></View>
         <Text style={label}>EXCLUSION LABEL</Text>
         <TextInput value={editingArea.label} onChangeText={(label) => setEditingArea((current) => current ? { ...current, label } : current)} placeholder="e.g. Airport or downtown" style={input} />
-        <Pressable onPress={saveArea} style={primaryButton}><Text style={primaryText}>{text.saveExcluded}</Text></Pressable>
+        <Pressable disabled={savingArea} onPress={saveArea} style={primaryButton}><Text style={primaryText}>{savingArea ? "Saving…" : text.saveExcluded}</Text></Pressable>
       </ScrollView>
     </ScreenContainer>;
   }
@@ -281,7 +319,7 @@ export default function HomeScreen() {
 
       <View style={card}><View style={rowBetween}><Text style={title}>{text.exclude}</Text><Text style={{ color: tealDark, fontWeight: "900" }}>{settings.excludedAreas.length}/{MAX_EXCLUDED_AREAS}</Text></View><Text style={helper}>{text.excludeHelp}</Text>
         {settings.excludedAreas.map((area) => <View key={area.id} style={areaRow}><View style={rowBetween}><Text style={{ color: ink, fontWeight: "800", flex: 1 }}>{area.label}</Text><Pressable onPress={() => void removeArea(area.id)}><Text style={{ color: red, fontWeight: "800" }}>{text.remove}</Text></Pressable></View><Text style={{ color: muted, fontSize: 11, marginTop: 4 }}>{area.latitude.toFixed(5)}, {area.longitude.toFixed(5)} · {area.radiusMeters >= 1000 ? `${(area.radiusMeters / 1000).toFixed(area.radiusMeters % 1000 ? 1 : 0)} km` : `${area.radiusMeters} m`}</Text></View>)}
-        <Pressable onPress={beginAddArea} style={secondaryButton}><Text style={{ color: tealDark, fontWeight: "900" }}>{text.chooseExcluded}</Text></Pressable>
+        {settings.excludedAreas.length < MAX_EXCLUDED_AREAS && <Pressable disabled={savingArea} onPress={beginAddArea} style={secondaryButton}><Text style={{ color: tealDark, fontWeight: "900" }}>{text.chooseExcluded}</Text></Pressable>}
       </View>
 
       <Pressable onPress={() => void save()} style={primaryButton}><Text style={primaryText}>{saved ? text.saved : text.saveRules}</Text></Pressable>
