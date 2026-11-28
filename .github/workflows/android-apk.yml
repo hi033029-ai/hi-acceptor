@@ -2,7 +2,7 @@ name: Build Android APK
 on:
   push:
     branches: [fix/jeeny-offer-safety]
-    paths: ['.github/workflows/android-apk.yml']
+    paths: ['.github/workflows/android-apk.yml', 'modules/hi-acceptor/**']
   workflow_dispatch:
 
 permissions:

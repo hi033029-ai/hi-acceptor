@@ -61,7 +61,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private var lastActiveTripAt = 0L
   private var eventCount = 0
   private val currencyAliases = mapOf(
-    "SR" to "SAR", "﷼" to "SAR", "ر.س" to "SAR", "ر.س." to "SAR", "ريال سعودي" to "SAR",
+    "\u20C1" to "SAR", "SR" to "SAR", "﷼" to "SAR", "ر.س" to "SAR", "ر.س." to "SAR", "ريال سعودي" to "SAR",
     "د.أ" to "JOD", "د.إ" to "AED", "€" to "EUR", "£" to "GBP",
     "zł" to "PLN", "Kč" to "CZK", "Ft" to "HUF", "lei" to "RON",
     "₹" to "INR", "₦" to "NGN", "₴" to "UAH", "₺" to "TRY"
@@ -80,6 +80,12 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private val pickupDuration = """(\d+(?:[.,]\d{1,2})?)\s*$minuteUnit"""
   private val pickupBefore = Regex("""(?:^|\|)\s*$pickupLabel\s*[:：]?\s*(?:\|\s*)?$pickupDuration\s*(?=\||$)""", RegexOption.IGNORE_CASE)
   private val pickupAfter = Regex("""(?:^|\|)\s*$pickupDuration\s+(?:to\s+pick[- ]?up|hasta la recogida|avant la prise en charge)\s*(?=\||$)""", RegexOption.IGNORE_CASE)
+  private val jeenyPickupAway = Regex("""(?:^|\|)\s*$pickupDuration\s+away\s*(?=\||$)""", RegexOption.IGNORE_CASE)
+  private val jeenyEarningsAmount = Regex(
+    """(?:^|\|)\s*(?:you['’]ll earn|you will earn)\s*[:：]?\s*\|\s*($fareAmount)\s*\|\s*net earning after fees and vat\s*(?=\||$)""",
+    RegexOption.IGNORE_CASE
+  )
+  private val saudiCountry = Regex("""(?:Saudi Arabia|السعودية)(?=\s*[,|]|\s*$)""", RegexOption.IGNORE_CASE)
   private var settings = JSONObject()
   private val geocoderExecutor = Executors.newSingleThreadExecutor()
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -406,9 +412,14 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       val amount = parseFareAmount(match.groupValues[2].ifBlank { match.groupValues[3] }, code)
       code to amount
     }.distinct().toList()
-    val (currency, amount) = fares.singleOrNull() ?: return null
+    val (currency, amount) = when {
+      fares.size == 1 -> fares.single()
+      fares.isEmpty() && target == JEENY -> "SAR" to jeenySaudiFare(text)
+      else -> return null
+    }
     val fare = amount ?: return null
-    val pickupValues = (pickupBefore.findAll(text) + pickupAfter.findAll(text))
+    val pickupMatches = pickupBefore.findAll(text) + pickupAfter.findAll(text)
+    val pickupValues = (if (target == JEENY) pickupMatches + jeenyPickupAway.findAll(text) else pickupMatches)
       .mapNotNull { it.groupValues[1].replace(',', '.').toDoubleOrNull() }.distinct().toList()
     val pickup = pickupValues.singleOrNull()
       ?: if (pickupValues.isEmpty() && target == JEENY && currency == "SAR") {
@@ -417,6 +428,13 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
           .mapNotNull { it.replace(',', '.').toDoubleOrNull() }.distinct().singleOrNull()
       } else null
     return Parsed(fare, currency, pickup ?: return null, extractDestination(text, target).orEmpty())
+  }
+
+  private fun jeenySaudiFare(text: String): Double? {
+    // Some cards display the currency as an image with no accessible label.
+    if (!saudiCountry.containsMatchIn(text)) return null
+    val amount = jeenyEarningsAmount.findAll(text).singleOrNull()?.groupValues?.get(1) ?: return null
+    return parseFareAmount(amount, "SAR")
   }
 
   private fun classifyScreen(allText: String, roots: List<AccessibilityNodeInfo>): DriverScreen {
@@ -432,7 +450,8 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     val offline = offlineLabel && onlineAction
     if (offline) return DriverScreen.OFFLINE_HOME
 
-    val hasMoney = localizedMoney.containsMatchIn(allText)
+    val hasMoney = localizedMoney.containsMatchIn(allText) ||
+      (roots.any { it.packageName?.toString() == JEENY } && jeenySaudiFare(allText) != null)
     val hasMinutes = etaRegex.containsMatchIn(allText)
     val hasAccept = roots.any { findAcceptNode(it) != null }
     if (hasMoney && hasMinutes && hasAccept) return DriverScreen.OFFER
@@ -545,7 +564,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
 
   private fun findAcceptNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
     val labels = listOfNotNull(node.text, node.contentDescription).map { normalizeOfferText(it.toString()).trim().lowercase(Locale.ROOT) }
-    val explicitAccept = listOf("accept", "accept ride", "accept now", "take ride", "قبول", "قبول الطلب", "قبول الرحلة", "اقبل", "aceptar", "aceitar", "accepter", "annehmen", "akzeptieren", "akceptuj", "przyjmij", "прийняти", "принять", "قبول کریں").any { it in labels }
+    val explicitAccept = listOf("accept", "accept offer", "accept ride", "accept now", "take ride", "قبول", "قبول الطلب", "قبول الرحلة", "اقبل", "aceptar", "aceitar", "accepter", "annehmen", "akzeptieren", "akceptuj", "przyjmij", "прийняти", "принять", "قبول کریں").any { it in labels }
     if (explicitAccept && node.isVisibleToUser && node.isEnabled && (node.isClickable || node.childCount == 0)) return node
     for (index in 0 until node.childCount) {
       val child = node.getChild(index) ?: continue
