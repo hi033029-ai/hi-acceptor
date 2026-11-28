@@ -54,7 +54,17 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private var handledOffer: Offer? = null
   private var pendingLookup: Offer? = null
   private var pendingAcceptance: PendingAcceptance? = null
-  private var lastOnlineAttemptAt = 0L
+  private var onlineRequestedSession: String? = null
+  private var onlineClickSession: String? = null
+  private var recenterSession: String? = null
+  private val periodicRecenter = object : Runnable {
+    override fun run() {
+      val session = recenterSession ?: return
+      if (!isJeenySession(session)) return
+      recenterJeenyMap(session)
+      mainHandler.postDelayed(this, 60_000L)
+    }
+  }
   private var lastGeocodeAt = 0L
   private var lastToastAt = 0L
   private var lastSeenWriteAt = 0L
@@ -114,12 +124,30 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private fun readSettings(json: String?): JSONObject =
     runCatching { JSONObject(json ?: "{}") }.getOrDefault(JSONObject())
 
-  fun scheduleOnlineTap() {
-    mainHandler.postDelayed({
-      if (serviceConnected && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("operationEnabled", false)) {
-        rootInActiveWindow?.let { ensureOnline(it) }
+  fun startJeenyHomeActions() {
+    mainHandler.post {
+      val session = getSharedPreferences(PREFS, MODE_PRIVATE).getString("operationSession", null) ?: return@post
+      if (!isJeenySession(session)) return@post
+      onlineRequestedSession = session
+      startRecenterTimer(session)
+      listOf(0L, 500L, 1500L, 3000L).forEach { delay ->
+        mainHandler.postDelayed({ rootInActiveWindow?.let { ensureOnline(it, session) } }, delay)
       }
-    }, 1500)
+    }
+  }
+
+  private fun isJeenySession(session: String): Boolean {
+    val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+    return serviceConnected && prefs.getBoolean("operationEnabled", false) &&
+      prefs.getString("operationSession", null) == session &&
+      driverPackage(prefs.getString("settings", null)) == JEENY
+  }
+
+  private fun startRecenterTimer(session: String) {
+    if (recenterSession == session) return
+    recenterSession = session
+    mainHandler.removeCallbacks(periodicRecenter)
+    mainHandler.postDelayed(periodicRecenter, 60_000L)
   }
 
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -136,6 +164,8 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     val settingsJson = prefs.getString("settings", null)
     val target = driverPackage(settingsJson) ?: return
     if (!windowChanged && sender != target) return
+    val operationSession = prefs.getString("operationSession", null)
+    if (target == JEENY && operationSession != null) startRecenterTimer(operationSession)
     val foreground = rootInActiveWindow
     if (windowChanged) {
       val previous = activeOffer
@@ -155,7 +185,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       return
     }
     if (screen == DriverScreen.OFFLINE_HOME) {
-      if (target == JEENY && isForeground && ensureOnline(primaryRoot)) return
+      if (target == JEENY && isForeground && operationSession != null && ensureOnline(primaryRoot, operationSession)) return
       recordSeen(prefs, "[state=OFFLINE_HOME] No offer")
       return
     }
@@ -253,25 +283,20 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     handledOffer = offer
     if (performNodeClick(findRejectNode(root), root.windowId, offer.driverPackage)) {
       prefs.edit().putString("lastEvent", "Decline requested (unconfirmed): $reason").apply()
-      if (offer.driverPackage == JEENY && rootInActiveWindow?.windowId == offer.windowId) scheduleMapRecenter(offer.operationSession)
+      if (offer.driverPackage == JEENY) offer.operationSession?.let(::scheduleMapRecenter)
     } else {
       prefs.edit().putString("lastEvent", "Skipped: $reason; decline control unavailable").apply()
     }
   }
 
-  private fun ensureOnline(root: AccessibilityNodeInfo): Boolean {
-    val now = SystemClock.elapsedRealtime()
-    if (now - lastOnlineAttemptAt < 5000) return false
-    if (driverPackage(getSharedPreferences(PREFS, MODE_PRIVATE).getString("settings", null)) != JEENY ||
+  private fun ensureOnline(root: AccessibilityNodeInfo, session: String): Boolean {
+    if (onlineRequestedSession != session || onlineClickSession == session || !isJeenySession(session) ||
         root.packageName?.toString() != JEENY ||
         classifyScreen(collectText(root).joinToString(" | "), listOf(root)) != DriverScreen.OFFLINE_HOME) return false
-    val clicked = performNodeClick(findGoOnlineNode(root), root.windowId)
-    if (clicked) {
-      lastOnlineAttemptAt = now
-      getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("lastEvent", "Jeeny online mode started").apply()
-      return true
-    }
-    return false
+    if (!performNodeClick(findGoOnlineNode(root), root.windowId)) return false
+    onlineClickSession = session
+    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("lastEvent", "Jeeny Go Online requested").apply()
+    return true
   }
 
   private fun completeDecision(offer: Offer, points: List<Pair<Double, Double>>) {
@@ -332,29 +357,34 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     notifyAccepted()
   }
 
-  private fun scheduleMapRecenter(operationSession: String?) {
-    val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+  private fun scheduleMapRecenter(session: String) {
     var recentered = false
-    listOf(350L, 900L, 1800L).forEach { delay -> mainHandler.postDelayed({
-      if (recentered || !serviceConnected ||
-          !prefs.getBoolean("operationEnabled", false) ||
-          prefs.getString("operationSession", null) != operationSession ||
-          driverPackage(prefs.getString("settings", null)) != JEENY) return@postDelayed
-      if (SystemClock.elapsedRealtime() - lastActiveTripAt < 5000L) return@postDelayed
-      val root = rootInActiveWindow?.takeIf { it.packageName?.toString() == JEENY } ?: return@postDelayed
-      val text = collectText(root).joinToString(" | ").take(5000)
-      val state = classifyScreen(text, listOf(root))
-      if (state != DriverScreen.ONLINE_HOME) return@postDelayed
-      if (performNodeClick(findMapRecenterNode(root), root.windowId)) recentered = true
-    }, delay) }
+    for (delay in listOf(350L, 900L, 1800L)) {
+      mainHandler.postDelayed({
+        if (!recentered) recentered = recenterJeenyMap(session)
+      }, delay)
+    }
+  }
+
+  private fun recenterJeenyMap(session: String): Boolean {
+    if (!isJeenySession(session) || SystemClock.elapsedRealtime() - lastActiveTripAt < 5000L) return false
+    val root = rootInActiveWindow?.takeIf { it.packageName?.toString() == JEENY } ?: return false
+    val visibleWindows = windows.orEmpty()
+    val homeLayer = visibleWindows.firstOrNull { it.id == root.windowId }?.layer ?: return false
+    // A separate Jeeny offer window may be displayed above the map.
+    if (visibleWindows.any { it.layer > homeLayer && it.root?.packageName?.toString() == JEENY }) return false
+    val text = collectText(root).joinToString(" | ").take(5000)
+    if (classifyScreen(text, listOf(root)) != DriverScreen.ONLINE_HOME) return false
+    return performNodeClick(findMapRecenterNode(root), root.windowId)
   }
 
   private fun findMapRecenterNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-    val description = sequenceOf(node.contentDescription?.toString(), node.text?.toString()).filterNotNull().joinToString(" ").lowercase(Locale.ROOT)
-    val resourceId = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
-    val recenterLabel = listOf("my location", "current location", "your location", "recenter", "re-center", "locate", "center", "relocate", "موقعي", "موقعك", "الموقع الحالي", "إعادة التمركز", "تحديد الموقع").any(description::contains)
-    val recenterResource = listOf("my_location", "current_location", "recenter", "location_button", "user_location").any(resourceId::contains)
-    if ((recenterLabel || recenterResource) && node.isEnabled && node.isClickable) return node
+    val labels = listOfNotNull(node.contentDescription, node.text).map(::normalizedControlLabel)
+    val resourceId = node.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.ROOT)
+    val recenterLabel = listOf("my location", "current location", "your location", "recenter", "re-center", "recenter map", "موقعي", "موقعك", "الموقع الحالي", "إعادة التمركز", "تحديد الموقع").any { it in labels }
+    val recenterResource = resourceId in setOf("my_location", "current_location", "recenter", "recenter_map", "location_button", "user_location")
+    if ((recenterLabel || recenterResource) && node.isVisibleToUser && node.isEnabled &&
+        (node.isClickable || node.childCount == 0)) return node
     for (index in 0 until node.childCount) {
       val child = node.getChild(index) ?: continue
       findMapRecenterNode(child)?.let { return it }
@@ -446,7 +476,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     if (activeMarkers.any(normalized::contains)) return DriverScreen.ACTIVE_TRIP
 
     val offlineLabel = normalized.contains("you're offline") || normalized.contains("you’re offline") || normalized.contains("غير متصل")
-    val onlineAction = normalized.contains("go online") || normalized.contains("تشغيل")
+    val onlineAction = roots.any { findGoOnlineNode(it) != null }
     val offline = offlineLabel && onlineAction
     if (offline) return DriverScreen.OFFLINE_HOME
 
@@ -551,10 +581,13 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     return own + children
   }
 
+  private fun normalizedControlLabel(value: CharSequence): String =
+    normalizeOfferText(value.toString()).trim().lowercase(Locale.ROOT).replace(Regex("""\s+"""), " ")
+
   private fun findGoOnlineNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-    val label = sequenceOf(node.text?.toString(), node.contentDescription?.toString()).filterNotNull().joinToString(" ").lowercase(Locale.ROOT)
-    val goOnline = listOf("go online", "start accepting", "start accepting rides", "start work", "بدء العمل", "بدء استقبال الرحلات", "تشغيل").any(label::contains)
-    if (goOnline && node.isEnabled && (node.isClickable || node.childCount == 0)) return node
+    val labels = listOfNotNull(node.text, node.contentDescription).map(::normalizedControlLabel)
+    val goOnline = listOf("go online", "start accepting", "start accepting rides", "start work", "بدء العمل", "بدء استقبال الرحلات", "تشغيل").any { it in labels }
+    if (goOnline && node.isVisibleToUser && node.isEnabled && (node.isClickable || node.childCount == 0)) return node
     for (index in 0 until node.childCount) {
       val child = node.getChild(index) ?: continue
       findGoOnlineNode(child)?.let { return it }
