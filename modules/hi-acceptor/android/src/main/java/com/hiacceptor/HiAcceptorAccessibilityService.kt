@@ -130,8 +130,19 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       if (!isJeenySession(session)) return@post
       onlineRequestedSession = session
       startRecenterTimer(session)
-      listOf(0L, 500L, 1500L, 3000L).forEach { delay ->
-        mainHandler.postDelayed({ rootInActiveWindow?.let { ensureOnline(it, session) } }, delay)
+      val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+      prefs.edit().putString("lastEvent", "Waiting for Jeeny to open").apply()
+      for (delay in listOf(0L, 500L, 1500L, 3000L)) {
+        mainHandler.postDelayed({
+          if (onlineClickSession != session && isJeenySession(session)) {
+            val root = foregroundDriverRoot(JEENY)
+            if (root == null) {
+              prefs.edit().putString("lastEvent", "Jeeny screen is not visible to Android Accessibility").apply()
+            } else {
+              inspectDriverWindow(root, true, prefs, prefs.getString("settings", null), JEENY, session)
+            }
+          }
+        }, delay)
       }
     }
   }
@@ -171,11 +182,38 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
       val previous = activeOffer
       if (previous != null && visibleDriverRoot(previous.windowId, target, foreground) == null) activeOffer = null
     }
-    val primaryRoot = visibleDriverRoot(event.windowId, target, foreground) ?: return
-    val isForeground = foreground?.windowId == primaryRoot.windowId
+    // Some window events report an unset or different ID during a transition.
+    // Fall back only to a verified foreground window owned by the selected app.
+    val primaryRoot = visibleDriverRoot(event.windowId, target, foreground) ?: foregroundDriverRoot(target)
+    if (primaryRoot == null) {
+      if (sender == target) prefs.edit().putString("lastEvent", "Driver app screen is not visible to Android Accessibility").apply()
+      return
+    }
+    val isForeground = foreground?.windowId == primaryRoot.windowId || primaryRoot.window?.isActive == true
+    inspectDriverWindow(primaryRoot, isForeground, prefs, settingsJson, target, operationSession)
+  }
+
+  private fun foregroundDriverRoot(target: String): AccessibilityNodeInfo? {
+    val active = rootInActiveWindow
+    if (active != null) return active.takeIf { it.packageName?.toString() == target }
+    return windows.orEmpty().firstOrNull { it.isActive }?.root?.takeIf { it.packageName?.toString() == target }
+  }
+
+  private fun inspectDriverWindow(
+    primaryRoot: AccessibilityNodeInfo,
+    isForeground: Boolean,
+    prefs: SharedPreferences,
+    settingsJson: String?,
+    target: String,
+    operationSession: String?,
+  ) {
     eventCount++
 
     val allText = collectText(primaryRoot).joinToString(" | ").take(5000)
+    if (allText.isBlank()) {
+      prefs.edit().putString("lastEvent", "Driver app opened, but its screen text is unavailable").apply()
+      return
+    }
     val screen = classifyScreen(allText, listOf(primaryRoot))
     if (screen != DriverScreen.OFFER && activeOffer?.windowId == primaryRoot.windowId) activeOffer = null
     if (pendingAcceptance?.offer?.let { it.windowId == primaryRoot.windowId && it.driverPackage == target } == true) confirmAcceptance(prefs, primaryRoot, screen)
@@ -186,10 +224,20 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
     }
     if (screen == DriverScreen.OFFLINE_HOME) {
       if (target == JEENY && isForeground && operationSession != null && ensureOnline(primaryRoot, operationSession)) return
+      prefs.edit().putString("lastEvent", "Jeeny is offline. Go Online control did not respond.").apply()
       recordSeen(prefs, "[state=OFFLINE_HOME] No offer")
       return
     }
     if (screen != DriverScreen.OFFER) {
+      if (screen == DriverScreen.ONLINE_HOME) {
+        if (prefs.getString("lastSeen", "").orEmpty().contains("[state=ONLINE_HOME]").not()) {
+          prefs.edit().putString("lastEvent", "Driver app is visible. Waiting for an offer.").apply()
+        }
+      } else if (findAcceptNode(primaryRoot) != null) {
+        prefs.edit().putString("lastEvent", "Offer button found. Fare or pickup time is unreadable.").apply()
+      } else if (prefs.getString("lastEvent", null) in setOf("Waiting for Jeeny to open", "Jeeny screen is not visible to Android Accessibility")) {
+        prefs.edit().putString("lastEvent", "Jeeny is visible. No recognized ride or home control.").apply()
+      }
       recordSeen(prefs, "[state=${screen.name}] Ignored non-offer screen")
       return
     }
@@ -272,7 +320,9 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
         prefs.getString("settings", null) != offer.settingsJson ||
         prefs.getString("operationSession", null) != offer.operationSession ||
         SystemClock.elapsedRealtime() - lastActiveTripAt < 5000L) return null
-    val root = visibleDriverRoot(offer.windowId, offer.driverPackage, rootInActiveWindow) ?: return null
+    val root = visibleDriverRoot(offer.windowId, offer.driverPackage, rootInActiveWindow)
+      ?: foregroundDriverRoot(offer.driverPackage)?.takeIf { it.windowId == offer.windowId }
+      ?: return null
     val text = collectText(root).joinToString(" | ").take(5000)
     return root.takeIf { text == offer.text && classifyScreen(text, listOf(root)) == DriverScreen.OFFER }
   }
@@ -368,7 +418,7 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
 
   private fun recenterJeenyMap(session: String): Boolean {
     if (!isJeenySession(session) || SystemClock.elapsedRealtime() - lastActiveTripAt < 5000L) return false
-    val root = rootInActiveWindow?.takeIf { it.packageName?.toString() == JEENY } ?: return false
+    val root = foregroundDriverRoot(JEENY) ?: return false
     val visibleWindows = windows.orEmpty()
     val homeLayer = visibleWindows.firstOrNull { it.id == root.windowId }?.layer ?: return false
     // A separate Jeeny offer window may be displayed above the map.
@@ -587,7 +637,8 @@ class HiAcceptorAccessibilityService : AccessibilityService() {
   private fun findGoOnlineNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
     val labels = listOfNotNull(node.text, node.contentDescription).map(::normalizedControlLabel)
     val goOnline = listOf("go online", "start accepting", "start accepting rides", "start work", "بدء العمل", "بدء استقبال الرحلات", "تشغيل").any { it in labels }
-    if (goOnline && node.isVisibleToUser && node.isEnabled && (node.isClickable || node.childCount == 0)) return node
+    val resourceId = node.viewIdResourceName?.substringAfterLast('/')
+    if ((goOnline || resourceId in setOf("go_online", "go_online_button", "btn_go_online")) && node.isVisibleToUser && node.isEnabled && (node.isClickable || node.childCount == 0)) return node
     for (index in 0 until node.childCount) {
       val child = node.getChild(index) ?: continue
       findGoOnlineNode(child)?.let { return it }

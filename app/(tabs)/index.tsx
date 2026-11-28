@@ -42,6 +42,7 @@ export default function HomeScreen() {
   const [accessibility, setAccessibility] = useState(false);
   const [enabled, setEnabled] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [driverStatus, setDriverStatus] = useState<string>();
   const [saved, setSaved] = useState(false);
   const [changingLanguage, setChangingLanguage] = useState(false);
   const [working, setWorking] = useState(false);
@@ -85,6 +86,7 @@ export default function HomeScreen() {
     }
     setAccessibility(allowed);
     setConnected(hasNativeAcceptor && nativeStatus.connected);
+    setDriverStatus(nativeStatus.lastEvent);
     setEnabled(hasNativeAcceptor && nativeStatus.enabled);
   }, []);
 
@@ -107,6 +109,7 @@ export default function HomeScreen() {
       if (status) {
         setAccessibility(status.accessibilityEnabled);
         setConnected(status.connected);
+        setDriverStatus(status.lastEvent);
         setEnabled(status.enabled);
       }
     }, 2000);
@@ -301,6 +304,9 @@ export default function HomeScreen() {
             {needsSetup && <Text style={{ color: "#CCDDF4", fontSize: 12 }}>{text.setupNeeded}</Text>}
           </View>
         </View>
+        {serviceRunning && driverStatus && (
+          <Text accessibilityLiveRegion="polite" style={{ color: "#CCDDF4", fontSize: 13, marginTop: 12 }}>{driverStatus}</Text>
+        )}
         <Pressable accessibilityRole="button" accessibilityState={{ disabled: working }} disabled={working}
           onPress={() => void toggleAutomation()} style={[primaryButton, { marginTop: 17, backgroundColor: enabled ? "#A92C3A" : teal }]}>
           <Text style={primaryText}>{working ? text.working : enabled ? text.stop : needsSetup ? text.setup : text.start}</Text>
